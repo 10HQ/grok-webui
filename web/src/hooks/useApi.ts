@@ -42,6 +42,11 @@ export const api = {
   addProject: (name: string, cwd: string) =>
     json<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, cwd }) }),
   removeProject: (id: string) => json<{ ok: boolean }>(`/api/projects/${id}`, { method: "DELETE" }),
+  renameProject: (id: string, name: string) =>
+    json<Project>(`/api/projects/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
   listThreads: (projectId: string) => json<Thread[]>(`/api/projects/${projectId}/threads`),
   createThread: (projectId: string, title?: string) =>
     json<Thread>(`/api/projects/${projectId}/threads`, {
@@ -49,12 +54,22 @@ export const api = {
       body: JSON.stringify({ title }),
     }),
   getThread: (id: string) => json<Thread>(`/api/threads/${id}`),
+  renameThread: (id: string, title: string) =>
+    json<Thread>(`/api/threads/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
   deleteThread: (id: string) => json<{ ok: boolean }>(`/api/threads/${id}`, { method: "DELETE" }),
+  exportThreadUrl: (id: string) => `/api/threads/${id}/export`,
   tree: (projectId: string) =>
     json<{ cwd: string; tree: TreeNode[] }>(`/api/projects/${projectId}/tree`),
   file: (projectId: string, path: string) =>
     json<{ path: string; content: string }>(
       `/api/projects/${projectId}/file?path=${encodeURIComponent(path)}`
+    ),
+  searchFiles: (projectId: string, q: string) =>
+    json<{ files: string[] }>(
+      `/api/projects/${projectId}/search-files?q=${encodeURIComponent(q)}`
     ),
   git: (projectId: string) =>
     json<{ ok: boolean; branch?: string; files: GitFile[] }>(`/api/projects/${projectId}/git`),

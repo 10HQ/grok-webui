@@ -19,6 +19,10 @@ import {
   Puzzle,
   Mic,
   MicOff,
+  Settings,
+  Trash2,
+  Download as DownloadIcon,
+  ScrollText,
 } from "lucide-react";
 import clsx from "clsx";
 import { api, type ModelInfo } from "./hooks/useApi";
@@ -28,6 +32,11 @@ import { MessageList } from "./components/MessageList";
 import { FileTree } from "./components/FileTree";
 import { DiffView } from "./components/DiffView";
 import { PluginsModal } from "./components/PluginsModal";
+import {
+  SettingsModal,
+  loadSettings,
+  type AppSettings,
+} from "./components/SettingsModal";
 import type { GitFile, Project, Thread, ThreadMessage, TreeNode } from "./types";
 
 const SUGGESTIONS = [
@@ -83,6 +92,11 @@ export default function App() {
   const [gitBusy, setGitBusy] = useState(false);
   const [gitNotice, setGitNotice] = useState<string | null>(null);
   const [pluginsOpen, setPluginsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [agentLogs, setAgentLogs] = useState<string[]>([]);
+  const [atQuery, setAtQuery] = useState<string | null>(null);
+  const [atFiles, setAtFiles] = useState<string[]>([]);
   const [usage, setUsage] = useState<{
     contextUsed: number;
     contextSize: number;
@@ -306,8 +320,13 @@ export default function App() {
   }, [projectId, refreshSide]);
 
   useEffect(() => {
+    document.documentElement.dataset.theme = settings.theme;
+  }, [settings.theme]);
+
+  useEffect(() => {
+    if (!settings.autoScroll) return;
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [thread?.messages, thread?.status]);
+  }, [thread?.messages, thread?.status, settings.autoScroll]);
 
   const patchMessage = useCallback((messageId: string, fn: (m: ThreadMessage) => ThreadMessage) => {
     setThread((prev) => {
@@ -393,6 +412,13 @@ export default function App() {
       if (ev.type === "message_done" && p.threadId === threadId && p.usage) {
         setUsage(p.usage);
       }
+      if (ev.type === "agent_log" && p.threadId === threadId) {
+        const line = `[${p.level || "log"}] ${p.text || ""}`;
+        setAgentLogs((prev) => [...prev.slice(-200), line]);
+      }
+      if (ev.type === "hello") {
+        setAgentLogs((prev) => [...prev, `[sys] ${p.message || "connected"}`]);
+      }
     },
     [threadId, projectId, patchMessage, refreshSide]
   );
@@ -406,7 +432,12 @@ export default function App() {
     stopSpeech();
     setErr(null);
     setInput("");
-    const ok = send("prompt", { threadId, text: body, model: activeModel });
+    const ok = send("prompt", {
+      threadId,
+      text: body,
+      model: activeModel,
+      effort: settings.effort || undefined,
+    });
     if (!ok) setErr("WebSocket 未连接，请确认后端已启动");
   };
 
@@ -418,8 +449,67 @@ export default function App() {
     const t = await api.getThread(id);
     setThread(t);
     setThreadId(t.id);
-    // 切换任务时清空用量，等新会话推送
-    setUsage(null);
+    setUsage(t.usage || null);
+    setAgentLogs([]);
+  };
+
+  const removeThread = async (id: string) => {
+    if (!confirm("删除该任务及其对话记录？")) return;
+    await api.deleteThread(id);
+    if (projectId) {
+      const list = await api.listThreads(projectId);
+      setThreads(list);
+      if (threadId === id) {
+        if (list[0]) await loadThread(list[0].id);
+        else {
+          setThread(null);
+          setThreadId(null);
+          setUsage(null);
+        }
+      }
+    }
+  };
+
+  const removeProject = async (id: string) => {
+    if (!confirm("删除该项目？（仅从列表移除，不删磁盘文件）")) return;
+    await api.removeProject(id);
+    const list = await api.listProjects();
+    setProjects(list);
+    if (projectId === id) {
+      setProjectId(list[0]?.id || null);
+      setThreads([]);
+      setThread(null);
+      setThreadId(null);
+    }
+  };
+
+  const exportThread = () => {
+    if (!threadId) return;
+    window.open(api.exportThreadUrl(threadId), "_blank");
+  };
+
+  const onComposerChange = (value: string) => {
+    setInput(value);
+    // @ 文件引用
+    const m = value.match(/(?:^|[\s\n])@([^\s@]*)$/);
+    if (m && projectId) {
+      const q = m[1] || "";
+      setAtQuery(q);
+      api.searchFiles(projectId, q || ".").then((r) => setAtFiles(r.files || [])).catch(() => setAtFiles([]));
+    } else {
+      setAtQuery(null);
+      setAtFiles([]);
+    }
+  };
+
+  const insertAtFile = (file: string) => {
+    setInput((prev) => prev.replace(/(?:^|[\s\n])@([^\s@]*)$/, (all) => {
+      const lead = all.startsWith("@") ? "" : all[0];
+      return `${lead}@${file} `;
+    }));
+    setAtQuery(null);
+    setAtFiles([]);
+    taRef.current?.focus();
   };
 
   const fmtTok = (n: number) => {
@@ -536,6 +626,17 @@ export default function App() {
 
   const running = thread?.status === "running";
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && thread?.status === "running" && threadId) {
+        e.preventDefault();
+        send("cancel", { threadId });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [thread?.status, threadId, send]);
+
   return (
     <div className={clsx("app", !showRight && "no-right")}>
       <aside className="sidebar">
@@ -543,7 +644,7 @@ export default function App() {
           <div className="brand-mark">G</div>
           <div>
             <h1>Grok Code</h1>
-            <p>Grok 中文 Agent WebUI</p>
+            <p>Grok 中文 Agent WebUI · v1.2</p>
           </div>
         </div>
 
@@ -595,16 +696,27 @@ export default function App() {
           </div>
           <div className="list" style={{ maxHeight: 160 }}>
             {projects.map((p) => (
-              <button
+              <div
                 key={p.id}
                 className={clsx("list-item", projectId === p.id && "active")}
                 onClick={() => setProjectId(p.id)}
+                style={{ cursor: "pointer" }}
               >
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div className="title">{p.name}</div>
-                  <div className="sub">{p.cwd}</div>
+                  <div className="sub" title={p.cwd}>{p.cwd}</div>
                 </div>
-              </button>
+                <button
+                  className="icon-btn"
+                  title="删除项目"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeProject(p.id);
+                  }}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
             ))}
             {!projects.length && (
               <div style={{ color: "var(--text-mute)", fontSize: 12, padding: 8 }}>
@@ -623,17 +735,38 @@ export default function App() {
           </div>
           <div className="list">
             {threads.map((t) => (
-              <button
+              <div
                 key={t.id}
                 className={clsx("list-item", threadId === t.id && "active")}
                 onClick={() => loadThread(t.id)}
+                onDoubleClick={async () => {
+                  const title = prompt("重命名任务", t.title);
+                  if (title == null || !title.trim()) return;
+                  await api.renameThread(t.id, title.trim());
+                  if (projectId) setThreads(await api.listThreads(projectId));
+                  if (threadId === t.id) {
+                    const nt = await api.getThread(t.id);
+                    setThread(nt);
+                  }
+                }}
+                style={{ cursor: "pointer" }}
               >
                 <span className={clsx("dot", t.status)} />
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div className="title">{t.title}</div>
                   <div className="sub">{new Date(t.updatedAt).toLocaleString()}</div>
                 </div>
-              </button>
+                <button
+                  className="icon-btn"
+                  title="删除任务"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeThread(t.id);
+                  }}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
             ))}
             {projectId && !threads.length && (
               <div style={{ color: "var(--text-mute)", fontSize: 12, padding: 8 }}>
@@ -644,9 +777,14 @@ export default function App() {
         </div>
 
         <div className="sidebar-foot" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-          <button className="btn btn-ghost" style={{ width: "100%", justifyContent: "center" }} onClick={() => setPluginsOpen(true)}>
-            <Puzzle size={14} /> 插件管理
-          </button>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button className="btn btn-ghost" style={{ flex: 1, justifyContent: "center" }} onClick={() => setPluginsOpen(true)}>
+              <Puzzle size={14} /> 插件
+            </button>
+            <button className="btn btn-ghost" style={{ flex: 1, justifyContent: "center" }} onClick={() => setSettingsOpen(true)}>
+              <Settings size={14} /> 设置
+            </button>
+          </div>
           <span className={clsx("status-pill", connected && "ok")}>
             <span className="sdot" />
             {connected ? "后端已连接" : "后端未连接"}
@@ -719,6 +857,27 @@ export default function App() {
               </div>
             )}
           </div>
+          {threadId && (
+            <button className="icon-btn" title="导出 Markdown" onClick={exportThread}>
+              <DownloadIcon size={16} />
+            </button>
+          )}
+          <button
+            className="icon-btn"
+            title="Agent 日志"
+            onClick={() =>
+              setSettings((s) => {
+                const next = { ...s, showLogs: !s.showLogs };
+                localStorage.setItem("grok-webui-settings", JSON.stringify(next));
+                return next;
+              })
+            }
+          >
+            <ScrollText size={16} />
+          </button>
+          <button className="icon-btn" title="设置" onClick={() => setSettingsOpen(true)}>
+            <Settings size={16} />
+          </button>
           <button className="icon-btn" title="插件管理" onClick={() => setPluginsOpen(true)}>
             <Puzzle size={16} />
           </button>
@@ -735,6 +894,20 @@ export default function App() {
             </button>
           )}
         </div>
+
+        {settings.showLogs && (
+          <div className="log-panel">
+            <div className="log-head">
+              Agent 日志
+              <button type="button" className="icon-btn" onClick={() => setAgentLogs([])} title="清空">
+                <Trash2 size={12} />
+              </button>
+            </div>
+            <pre className="log-body">
+              {agentLogs.length ? agentLogs.join("\n") : "（暂无日志）"}
+            </pre>
+          </div>
+        )}
 
         <div className="messages">
           {err && (
@@ -809,26 +982,42 @@ export default function App() {
               value={listening && interim ? `${input}${input && !/[\s\n]$/.test(input) ? "" : ""}${interim}` : input}
               disabled={!thread}
               onChange={(e) => {
-                // 听写时以 final 为准，interim 只是预览；用户手动改则停掉 interim 干扰
                 if (listening && interim) {
-                  // 允许编辑：把当前显示值当作 input，清 interim 需停一下识别较复杂，直接 setInput 去掉 interim 部分
                   const shown = e.target.value;
                   if (interim && shown.endsWith(interim)) {
-                    setInput(shown.slice(0, shown.length - interim.length));
+                    onComposerChange(shown.slice(0, shown.length - interim.length));
                   } else {
-                    setInput(shown);
+                    onComposerChange(shown);
                   }
                 } else {
-                  setInput(e.target.value);
+                  onComposerChange(e.target.value);
                 }
               }}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  sendPrompt(input + (listening ? interim : ""));
+                  return;
+                }
+                if (e.key === "Enter" && !e.shiftKey && !atQuery) {
                   e.preventDefault();
                   sendPrompt(input + (listening ? interim : ""));
                 }
+                if (e.key === "Escape" && atQuery != null) {
+                  setAtQuery(null);
+                  setAtFiles([]);
+                }
               }}
             />
+            {atQuery != null && atFiles.length > 0 && (
+              <div className="at-menu">
+                {atFiles.slice(0, 12).map((f) => (
+                  <button key={f} type="button" className="at-item" onClick={() => insertAtFile(f)}>
+                    {f}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="composer-actions">
               <div className="model-picker" ref={modelPickerRef} title="切换模型（下一条消息生效）">
                 {customModel ? (
@@ -1115,6 +1304,13 @@ export default function App() {
       )}
 
       {pluginsOpen && <PluginsModal onClose={() => setPluginsOpen(false)} />}
+      {settingsOpen && (
+        <SettingsModal
+          value={settings}
+          onChange={setSettings}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
 
       {ghModal && (
         <div className="modal-backdrop" onClick={() => setGhModal(false)}>

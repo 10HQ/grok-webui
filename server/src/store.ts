@@ -22,6 +22,7 @@ export type ThreadMessage =
       ts: string;
       status: "streaming" | "done" | "error";
       error?: string;
+      usage?: Record<string, number>;
     };
 
 export type ToolEvent = {
@@ -35,6 +36,22 @@ export type ToolEvent = {
   ts: string;
 };
 
+export type UsageSnapshot = {
+  contextUsed: number;
+  contextSize: number;
+  lastInput: number;
+  lastOutput: number;
+  lastReasoning: number;
+  lastCached: number;
+  lastTotal: number;
+  sumInput: number;
+  sumOutput: number;
+  sumReasoning: number;
+  sumCached: number;
+  turns: number;
+  modelId?: string;
+};
+
 export type Thread = {
   id: string;
   projectId: string;
@@ -44,6 +61,8 @@ export type Thread = {
   messages: ThreadMessage[];
   agentSessionId?: string | null;
   status: "idle" | "running" | "error";
+  modelId?: string;
+  usage?: UsageSnapshot | null;
 };
 
 type Db = {
@@ -75,6 +94,8 @@ function write(db: Db) {
 }
 
 export const store = {
+  dataDir: DATA_DIR,
+
   listProjects(): Project[] {
     return read().projects.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   },
@@ -96,6 +117,17 @@ export const store = {
 
   getProject(id: string): Project | undefined {
     return read().projects.find((p) => p.id === id);
+  },
+
+  updateProject(id: string, patch: Partial<Pick<Project, "name" | "cwd">>) {
+    const db = read();
+    const p = db.projects.find((x) => x.id === id);
+    if (!p) return null;
+    if (patch.name != null) p.name = patch.name;
+    if (patch.cwd != null) p.cwd = patch.cwd;
+    p.updatedAt = new Date().toISOString();
+    write(db);
+    return p;
   },
 
   removeProject(id: string) {
@@ -145,13 +177,21 @@ export const store = {
     return t;
   },
 
+  deleteThread(id: string) {
+    const db = read();
+    const before = db.threads.length;
+    db.threads = db.threads.filter((t) => t.id !== id);
+    write(db);
+    return before !== db.threads.length;
+  },
+
   appendMessage(threadId: string, msg: ThreadMessage) {
     const db = read();
     const t = db.threads.find((x) => x.id === threadId);
     if (!t) return null;
     t.messages.push(msg);
     t.updatedAt = new Date().toISOString();
-    if (msg.role === "user" && t.title === "新任务") {
+    if (msg.role === "user" && (t.title === "新任务" || t.title === "New task")) {
       t.title = msg.text.slice(0, 40) + (msg.text.length > 40 ? "…" : "");
     }
     write(db);
@@ -160,5 +200,45 @@ export const store = {
 
   replaceMessages(threadId: string, messages: ThreadMessage[]) {
     return this.updateThread(threadId, { messages });
+  },
+
+  exportThreadMarkdown(id: string): string | null {
+    const t = this.getThread(id);
+    if (!t) return null;
+    const p = this.getProject(t.projectId);
+    const lines: string[] = [
+      `# ${t.title}`,
+      "",
+      `- Project: ${p?.name || t.projectId}`,
+      `- Path: ${p?.cwd || ""}`,
+      `- Model: ${t.modelId || "-"}`,
+      `- Updated: ${t.updatedAt}`,
+      "",
+      "---",
+      "",
+    ];
+    for (const m of t.messages) {
+      if (m.role === "user") {
+        lines.push(`## User`, "", m.text, "");
+      } else {
+        lines.push(`## Assistant`, "");
+        if (m.thoughts) {
+          lines.push(`<details><summary>Thinking</summary>`, "", m.thoughts, "", `</details>`, "");
+        }
+        if (m.tools?.length) {
+          lines.push(`### Tools`, "");
+          for (const tool of m.tools) {
+            lines.push(`- **${tool.title}** (${tool.status})`);
+          }
+          lines.push("");
+        }
+        lines.push(m.text || m.error || "", "");
+      }
+    }
+    if (t.usage) {
+      lines.push("---", "", "## Token usage", "");
+      lines.push("```json", JSON.stringify(t.usage, null, 2), "```", "");
+    }
+    return lines.join("\n");
   },
 };

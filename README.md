@@ -21,8 +21,18 @@ Browser-based workspace for Grok: projects, tasks, streaming chat, tool cards, d
 | 插件市场安装 / 启用 / 卸载 | Plugin marketplace install / enable / remove |
 | 实时语音转文字（Web Speech） | Real-time speech-to-text |
 | 全中文 UI | Full Chinese UI |
+| 深色/浅色主题 | Dark / light theme |
+| 推理强度切换 | Reasoning effort |
+| @ 引用项目文件 | @ file mentions |
+| 导出会话 Markdown | Export chat as Markdown |
+| 消息一键复制 | Copy messages |
+| 删除项目/任务 | Delete projects & threads |
+| Agent 日志面板 | Agent log panel |
+| 快捷键 Ctrl+Enter / Esc | Keyboard shortcuts |
 
 技术栈 / Stack: **Node.js + Express + WebSocket + React (Vite)**，通过 `grok agent stdio`（ACP）驱动本机 Grok。
+
+版本 / Version: **1.2.0**
 
 ---
 
@@ -115,7 +125,14 @@ npm run start -w server
 
 ---
 
+## Changelog 更新摘要 (1.2)
+
+- Settings: theme, reasoning effort, auto-scroll, logs  
+- Token usage bar; model picker (no OS select glitches)  
+- @file mention, export MD, copy message, delete project/thread  
+- GitHub clone/push, plugins marketplace, voice STT  
+- MIT license
+
 ## License 许可
 
-Private / personal use by default. Adjust as you like if you open-source further.  
-默认按个人/私有用途使用；若公开分发请自行补充许可证。
+MIT — see [LICENSE](./LICENSE).

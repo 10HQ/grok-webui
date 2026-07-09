@@ -17,6 +17,7 @@ import {
   gitCommit,
   gitPush,
   gitCommitAndPush,
+  searchFiles,
 } from "./fs-api.js";
 import {
   getGithubStatus,
@@ -97,6 +98,22 @@ function main() {
     }
   });
 
+  app.patch("/api/projects/:id", (req, res) => {
+    try {
+      const p = store.updateProject(req.params.id, {
+        name: req.body?.name,
+        cwd: req.body?.cwd,
+      });
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      res.json(p);
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
   app.delete("/api/projects/:id", (req, res) => {
     try {
       store.removeProject(req.params.id);
@@ -140,16 +157,47 @@ function main() {
     }
   });
 
+  app.patch("/api/threads/:id", (req, res) => {
+    try {
+      const patch: Record<string, unknown> = {};
+      if (typeof req.body?.title === "string") patch.title = req.body.title.trim() || "新任务";
+      if (typeof req.body?.modelId === "string") patch.modelId = req.body.modelId;
+      const t = store.updateThread(req.params.id, patch);
+      if (!t) {
+        res.status(404).json({ error: "任务不存在" });
+        return;
+      }
+      res.json(t);
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
   app.delete("/api/threads/:id", (req, res) => {
     try {
-      const dataDir =
-        process.env.GROK_WEBUI_DATA ||
-        path.join(process.env.USERPROFILE || process.cwd(), ".grok-webui");
-      const dbPath = path.join(dataDir, "db.json");
-      const db = JSON.parse(fs.readFileSync(dbPath, "utf8"));
-      db.threads = (db.threads || []).filter((x: { id: string }) => x.id !== req.params.id);
-      fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
+      const ok = store.deleteThread(req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: "任务不存在" });
+        return;
+      }
       res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/threads/:id/export", (req, res) => {
+    try {
+      const md = store.exportThreadMarkdown(req.params.id);
+      if (!md) {
+        res.status(404).json({ error: "任务不存在" });
+        return;
+      }
+      const t = store.getThread(req.params.id);
+      const filename = `${(t?.title || "chat").replace(/[\\/:*?"<>|]/g, "_").slice(0, 60)}.md`;
+      res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+      res.send(md);
     } catch (e) {
       res.status(500).json({ error: String(e) });
     }
@@ -179,6 +227,20 @@ function main() {
       res.json({ path: rel, content: readTextFile(p.cwd, rel) });
     } catch (e) {
       res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/projects/:id/search-files", (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      const q = String(req.query.q || "");
+      res.json({ files: searchFiles(p.cwd, q, 40) });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
     }
   });
 
@@ -552,6 +614,7 @@ function main() {
       if (u.reasoningTokens != null) cur.lastReasoning = u.reasoningTokens;
       if (u.cachedReadTokens != null) cur.lastCached = u.cachedReadTokens;
     }
+    store.updateThread(threadId, { usage: { ...cur } });
     send(state.ws, "usage", { threadId, usage: { ...cur } });
   }
 
@@ -606,9 +669,9 @@ function main() {
 
   async function handlePrompt(
     state: ClientState,
-    payload: { threadId: string; text: string; model?: string }
+    payload: { threadId: string; text: string; model?: string; effort?: string }
   ) {
-    const { threadId, text, model } = payload || {};
+    const { threadId, text, model, effort } = payload || {};
     if (!threadId || !text?.trim()) {
       send(state.ws, "error", { message: "缺少 threadId 或 text" });
       return;
@@ -653,14 +716,20 @@ function main() {
       defaultId: process.env.GROK_MODEL || "grok-4.5",
     }));
     const wantModel = (model || process.env.GROK_MODEL || defaultId).trim();
+    const wantEffort = (effort || process.env.GROK_EFFORT || "").trim() || null;
+    store.updateThread(threadId, { modelId: wantModel });
 
     let agent = state.agents.get(threadId);
-    // 模型切换：停掉旧 agent，用新模型开会话
-    if (agent && agent.isReady() && agent.getModel() !== wantModel) {
+    // 模型/推理强度切换：停掉旧 agent
+    if (
+      agent &&
+      agent.isReady() &&
+      (agent.getModel() !== wantModel || (agent.getEffort() || null) !== wantEffort)
+    ) {
       send(state.ws, "agent_log", {
         threadId,
         level: "info",
-        text: `切换模型 ${agent.getModel()} → ${wantModel}`,
+        text: `切换模型/推理 ${agent.getModel()}${agent.getEffort() ? "@" + agent.getEffort() : ""} → ${wantModel}${wantEffort ? "@" + wantEffort : ""}`,
       });
       await agent.stop();
       state.agents.delete(threadId);
@@ -673,6 +742,7 @@ function main() {
         cwd: project.cwd,
         model: wantModel,
         alwaysApprove: true,
+        effort: wantEffort,
       });
       agent = next;
       state.agents.set(threadId, next);
@@ -728,7 +798,9 @@ function main() {
             kind: update.kind,
             status: update.status || "running",
             input: update.rawInput,
-            paths: (update.locations || []).map((l) => l.path || "").filter(Boolean),
+            paths: ((update.locations || []) as Array<{ path?: string }>)
+              .map((l) => l.path || "")
+              .filter(Boolean),
             ts: new Date().toISOString(),
           };
           msg.tools.push(tool);
@@ -744,10 +816,12 @@ function main() {
             send(state.ws, "tool", { threadId, messageId: msg.id, tool, action: "update" });
           }
         } else if (su === "plan") {
-          msg.plan = (update.entries || []).map((e) => ({
-            content: e.content || "",
-            status: e.status,
-          }));
+          msg.plan = ((update.entries || []) as Array<{ content?: string; status?: string }>).map(
+            (e) => ({
+              content: e.content || "",
+              status: e.status,
+            })
+          );
           send(state.ws, "plan", { threadId, messageId: msg.id, plan: msg.plan });
         }
         store.replaceMessages(threadId, live.messages);

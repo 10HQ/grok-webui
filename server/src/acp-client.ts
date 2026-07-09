@@ -52,14 +52,21 @@ export class AcpClient extends EventEmitter {
   private cwd: string;
   private model: string;
   private alwaysApprove: boolean;
+  private effort: string | null;
   private ready = false;
   private bufferLines: string[] = [];
 
-  constructor(opts: { cwd: string; model?: string; alwaysApprove?: boolean }) {
+  constructor(opts: {
+    cwd: string;
+    model?: string;
+    alwaysApprove?: boolean;
+    effort?: string | null;
+  }) {
     super();
     this.cwd = opts.cwd;
     this.model = opts.model || process.env.GROK_MODEL || "grok-4.5";
     this.alwaysApprove = opts.alwaysApprove !== false;
+    this.effort = opts.effort || null;
   }
 
   getSessionId() {
@@ -68,6 +75,10 @@ export class AcpClient extends EventEmitter {
 
   getModel() {
     return this.model;
+  }
+
+  getEffort() {
+    return this.effort;
   }
 
   isReady() {
@@ -80,6 +91,9 @@ export class AcpClient extends EventEmitter {
     const bin = findGrokBin();
     const args = ["agent", "--model", this.model];
     if (this.alwaysApprove) args.push("--always-approve");
+    if (this.effort) {
+      args.push("--effort", this.effort);
+    }
     args.push("stdio");
 
     this.proc = spawn(bin, args, {

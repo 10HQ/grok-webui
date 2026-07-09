@@ -377,6 +377,38 @@ export async function gitPush(
   }
 }
 
+/** 简易文件名搜索，用于 @ 引用 */
+export function searchFiles(root: string, query: string, limit = 40): string[] {
+  const q = query.toLowerCase().trim();
+  if (!q) return [];
+  const out: string[] = [];
+
+  function walk(rel: string, depth: number) {
+    if (out.length >= limit || depth > 6) return;
+    const abs = path.join(root, rel);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (out.length >= limit) break;
+      if (IGNORE.has(ent.name) || (ent.name.startsWith(".") && ent.name !== ".env.example")) {
+        if (ent.name !== ".github") continue;
+      }
+      const child = path.join(rel, ent.name).replace(/\\/g, "/");
+      if (ent.isDirectory()) {
+        walk(child === ent.name ? ent.name : child, depth + 1);
+      } else if (ent.name.toLowerCase().includes(q) || child.toLowerCase().includes(q)) {
+        out.push(child.startsWith("/") ? child.slice(1) : child);
+      }
+    }
+  }
+  walk("", 0);
+  return out;
+}
+
 export async function gitCommitAndPush(
   root: string,
   message: string,

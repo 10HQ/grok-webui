@@ -1,7 +1,8 @@
 import type { RefObject } from "react";
+import { useState } from "react";
 import { Markdown } from "./Markdown";
 import type { ThreadMessage } from "../types";
-import { Wrench, Brain, ListChecks } from "lucide-react";
+import { Wrench, Brain, ListChecks, Copy, Check } from "lucide-react";
 
 function ToolCard({
   title,
@@ -49,6 +50,29 @@ function ToolCard({
   );
 }
 
+function CopyBtn({ text }: { text: string }) {
+  const [ok, setOk] = useState(false);
+  return (
+    <button
+      type="button"
+      className="msg-copy"
+      title="复制"
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          setOk(true);
+          setTimeout(() => setOk(false), 1200);
+        } catch {
+          /* ignore */
+        }
+      }}
+    >
+      {ok ? <Check size={12} /> : <Copy size={12} />}
+      {ok ? "已复制" : "复制"}
+    </button>
+  );
+}
+
 export function MessageList({
   messages,
   bottomRef,
@@ -64,13 +88,27 @@ export function MessageList({
         if (m.role === "user") {
           return (
             <div key={m.id} className="msg msg-user">
-              <div className="bubble">{m.text}</div>
+              <div className="bubble">
+                <div className="msg-toolbar">
+                  <CopyBtn text={m.text} />
+                </div>
+                {m.text}
+              </div>
             </div>
           );
         }
         return (
           <div key={m.id} className="msg msg-assistant">
-            <div className="label">Grok · 助手</div>
+            <div className="label-row">
+              <div className="label">Grok · 助手</div>
+              {(m.text || m.thoughts) && (
+                <CopyBtn
+                  text={[m.thoughts ? `思考:\n${m.thoughts}\n\n` : "", m.text || m.error || ""]
+                    .join("")
+                    .trim()}
+                />
+              )}
+            </div>
 
             {m.thoughts && (
               <details className="thought">

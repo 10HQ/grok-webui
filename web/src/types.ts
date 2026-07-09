@@ -40,6 +40,22 @@ export type Thread = {
   messages: ThreadMessage[];
   agentSessionId?: string | null;
   status: "idle" | "running" | "error";
+  modelId?: string;
+  usage?: {
+    contextUsed: number;
+    contextSize: number;
+    lastInput: number;
+    lastOutput: number;
+    lastReasoning: number;
+    lastCached: number;
+    lastTotal: number;
+    sumInput: number;
+    sumOutput: number;
+    sumReasoning: number;
+    sumCached: number;
+    turns: number;
+    modelId?: string;
+  } | null;
 };
 
 export type TreeNode = {
