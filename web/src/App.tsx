@@ -568,19 +568,6 @@ export default function App() {
     taRef.current?.focus();
   };
 
-  const fmtTok = (n: number) => {
-    if (!n || n <= 0) return "0";
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-    if (n >= 10_000) return `${(n / 1000).toFixed(1)}K`;
-    if (n >= 1000) return `${(n / 1000).toFixed(2)}K`;
-    return String(n);
-  };
-
-  const contextPct =
-    usage && usage.contextSize > 0
-      ? Math.min(100, Math.round((usage.contextUsed / usage.contextSize) * 1000) / 10)
-      : null;
-
   const createThread = async () => {
     if (!projectId) return;
     const t = await api.createThread(projectId);
