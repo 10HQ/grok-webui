@@ -664,10 +664,19 @@ function main() {
   wss.on("connection", (ws) => {
     const state: ClientState = { ws };
     clients.add(ws);
+    const connectedAt = Date.now();
+    console.log(
+      `[grok-webui] 客户端连接 (共 ${clients.size}) Agent存活=${globalAgents.size}`
+    );
     send(ws, "hello", {
       message: "已连接 Grok WebUI（Agent 全局池，刷新不会杀进程）",
       model: process.env.GROK_MODEL || "grok-4.5",
       agents: [...globalAgents.keys()],
+    });
+
+    // 个别浏览器会 idle 断线；收到 ping 立刻 pong
+    ws.on("pong", () => {
+      /* ok */
     });
 
     ws.on("message", async (raw) => {
@@ -752,10 +761,22 @@ function main() {
       }
     });
 
-    ws.on("close", () => {
+    ws.on("close", (code, reason) => {
       // 关键：不断开 Agent！只注销本浏览器连接
       clients.delete(ws);
-      console.log(`[grok-webui] 客户端断开，存活 Agent: ${globalAgents.size}`);
+      const lived = ((Date.now() - connectedAt) / 1000).toFixed(1);
+      // 短连接（<2s）多半是重复开页/预检，降噪
+      if (Number(lived) >= 2 || globalAgents.size > 0) {
+        console.log(
+          `[grok-webui] 客户端断开 ${lived}s code=${code} 剩余连接=${clients.size} Agent=${globalAgents.size}${
+            reason?.length ? ` reason=${reason.toString()}` : ""
+          }`
+        );
+      }
+    });
+
+    ws.on("error", (err) => {
+      console.warn(`[grok-webui] WS error: ${err.message}`);
     });
   });
 
