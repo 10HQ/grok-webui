@@ -513,11 +513,16 @@ function main() {
   const server = http.createServer(app);
 
   // 只用 noServer，手动处理 /ws upgrade，避免抢占其它连接
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    clientTracking: true,
+    maxPayload: 8 * 1024 * 1024,
+  });
 
   server.on("upgrade", (req, socket, head) => {
-    const url = req.url || "";
-    if (!url.startsWith("/ws")) {
+    const url = (req.url || "").split("?")[0];
+    if (url !== "/ws") {
       socket.destroy();
       return;
     }
@@ -525,6 +530,9 @@ function main() {
       wss.emit("connection", ws, req);
     });
   });
+
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
 
   type UsageState = {
     contextUsed: number;
