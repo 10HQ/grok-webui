@@ -23,8 +23,8 @@ html[data-theme="dark"] {
   --diff-del: rgba(240, 113, 120, 0.15);
   --radius: 10px;
   --radius-sm: 6px;
-  --font: "Noto Sans SC", "Segoe UI", system-ui, sans-serif;
-  --mono: "IBM Plex Mono", "Cascadia Code", Consolas, monospace;
+  --font: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Code", "Consolas", "Courier New", monospace;
   --sidebar: 260px;
   --right: 300px;
   --topbar-h: 52px;
