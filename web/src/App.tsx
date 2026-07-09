@@ -497,11 +497,9 @@ export default function App() {
 
   const loadThread = async (id: string) => {
     const t = await api.getThread(id);
-    // 刷新后若仍显示 running 但无活跃 agent，本地先解锁（服务端启动也会重置）
+    // running 可能是后台 Agent 仍在跑（全局池），不要 force_idle 杀进程
     if (t.status === "running") {
-      toast("检测到未结束任务，已本地解锁。若 Agent 仍在跑可点停止。", "info");
-      t.status = "idle";
-      send("force_idle", { threadId: id });
+      toast("该任务仍在运行中，可点停止结束。", "info");
     }
     setThread(t);
     setThreadId(t.id);

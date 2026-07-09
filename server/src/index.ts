@@ -542,10 +542,13 @@ function main() {
     modelId?: string;
   };
 
+  // 全局 Agent 池：WebSocket 重连/刷新页面不会杀掉正在跑的 agent
+  const globalAgents = new Map<string, AcpClient>();
+  const globalUsage = new Map<string, UsageState>();
+  const clients = new Set<WebSocket>();
+
   type ClientState = {
     ws: WebSocket;
-    agents: Map<string, AcpClient>;
-    usage: Map<string, UsageState>; // threadId -> usage
   };
 
   function emptyUsage(contextSize = 0): UsageState {
@@ -565,8 +568,20 @@ function main() {
     };
   }
 
+  function broadcast(type: string, payload: unknown) {
+    const data = JSON.stringify({ type, payload });
+    for (const c of clients) {
+      if (c.readyState === c.OPEN) {
+        try {
+          c.send(data);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
   function applyUsage(
-    state: ClientState,
     threadId: string,
     u: {
       phase?: string;
@@ -579,10 +594,10 @@ function main() {
       modelId?: string;
     }
   ) {
-    let cur = state.usage.get(threadId);
+    let cur = globalUsage.get(threadId);
     if (!cur) {
       cur = emptyUsage(u.contextSize || 0);
-      state.usage.set(threadId, cur);
+      globalUsage.set(threadId, cur);
     }
     if (u.contextSize && u.contextSize > 0) cur.contextSize = u.contextSize;
     if (u.modelId) cur.modelId = u.modelId;
@@ -610,19 +625,22 @@ function main() {
       if (u.totalTokens != null) cur.contextUsed = u.totalTokens;
       cur.turns += 1;
     } else {
-      // stream：主要更新上下文占用
       if (u.inputTokens != null) cur.lastInput = u.inputTokens;
       if (u.outputTokens != null) cur.lastOutput = u.outputTokens;
       if (u.reasoningTokens != null) cur.lastReasoning = u.reasoningTokens;
       if (u.cachedReadTokens != null) cur.lastCached = u.cachedReadTokens;
     }
     store.updateThread(threadId, { usage: { ...cur } });
-    send(state.ws, "usage", { threadId, usage: { ...cur } });
+    broadcast("usage", { threadId, usage: { ...cur } });
   }
 
   function send(ws: WebSocket, type: string, payload: unknown) {
     if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify({ type, payload }));
+      try {
+        ws.send(JSON.stringify({ type, payload }));
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -644,10 +662,12 @@ function main() {
   }
 
   wss.on("connection", (ws) => {
-    const state: ClientState = { ws, agents: new Map(), usage: new Map() };
+    const state: ClientState = { ws };
+    clients.add(ws);
     send(ws, "hello", {
-      message: "已连接 Grok WebUI",
+      message: "已连接 Grok WebUI（Agent 全局池，刷新不会杀进程）",
       model: process.env.GROK_MODEL || "grok-4.5",
+      agents: [...globalAgents.keys()],
     });
 
     ws.on("message", async (raw) => {
@@ -669,7 +689,7 @@ function main() {
         }
         if (msg.type === "cancel") {
           const threadId = msg.payload?.threadId as string;
-          const agent = state.agents.get(threadId);
+          const agent = globalAgents.get(threadId);
           if (agent) {
             try {
               await agent.cancel();
@@ -681,7 +701,7 @@ function main() {
             } catch {
               /* ignore */
             }
-            state.agents.delete(threadId);
+            globalAgents.delete(threadId);
           }
           const live = store.getThread(threadId);
           if (live) {
@@ -694,28 +714,37 @@ function main() {
           } else {
             store.updateThread(threadId, { status: "idle" });
           }
-          send(ws, "thread_status", { threadId, status: "idle" });
-          send(ws, "agent_log", {
+          broadcast("thread_status", { threadId, status: "idle" });
+          broadcast("agent_log", {
             threadId,
             level: "info",
             text: "任务已停止并解锁",
           });
+          return;
         }
 
+        // force_idle：只解锁状态，不杀仍在工作的 agent（避免误伤）
+        // 若 payload.kill === true 才真正停止
         if (msg.type === "force_idle") {
           const threadId = msg.payload?.threadId as string;
           if (!threadId) return;
-          const agent = state.agents.get(threadId);
-          if (agent) {
-            try {
-              await agent.stop();
-            } catch {
-              /* ignore */
+          const kill = msg.payload?.kill === true;
+          if (kill) {
+            const agent = globalAgents.get(threadId);
+            if (agent) {
+              try {
+                await agent.stop();
+              } catch {
+                /* ignore */
+              }
+              globalAgents.delete(threadId);
             }
-            state.agents.delete(threadId);
           }
-          store.updateThread(threadId, { status: "idle" });
-          send(ws, "thread_status", { threadId, status: "idle" });
+          // 仅当没有活 agent，或明确 kill 时解锁
+          if (kill || !globalAgents.has(threadId)) {
+            store.updateThread(threadId, { status: "idle" });
+            broadcast("thread_status", { threadId, status: "idle" });
+          }
         }
       } catch (e) {
         console.error("[ws]", e);
@@ -724,20 +753,9 @@ function main() {
     });
 
     ws.on("close", () => {
-      // 断开时结束本连接的 agent，并解锁对应任务（避免刷新后永久 running）
-      for (const [threadId, agent] of state.agents) {
-        void agent.stop();
-        const live = store.getThread(threadId);
-        if (live?.status === "running") {
-          const messages = live.messages.map((m) =>
-            m.role === "assistant" && m.status === "streaming"
-              ? { ...m, status: "error" as const, error: "连接断开，任务已中断" }
-              : m
-          );
-          store.updateThread(threadId, { status: "idle", messages });
-        }
-      }
-      state.agents.clear();
+      // 关键：不断开 Agent！只注销本浏览器连接
+      clients.delete(ws);
+      console.log(`[grok-webui] 客户端断开，存活 Agent: ${globalAgents.size}`);
     });
   });
 
@@ -769,7 +787,7 @@ function main() {
       ts: new Date().toISOString(),
     };
     store.appendMessage(threadId, userMsg);
-    send(state.ws, "message", { threadId, message: userMsg });
+    broadcast("message", { threadId, message: userMsg });
 
     const asstId = randomUUID();
     const asstMsg: ThreadMessage = {
@@ -783,8 +801,8 @@ function main() {
     };
     store.appendMessage(threadId, asstMsg);
     store.updateThread(threadId, { status: "running" });
-    send(state.ws, "message", { threadId, message: asstMsg });
-    send(state.ws, "thread_status", { threadId, status: "running" });
+    broadcast("message", { threadId, message: asstMsg });
+    broadcast("thread_status", { threadId, status: "running" });
 
     const { defaultId } = await listModels().catch(() => ({
       defaultId: process.env.GROK_MODEL || "grok-4.5",
@@ -793,20 +811,20 @@ function main() {
     const wantEffort = (effort || process.env.GROK_EFFORT || "").trim() || null;
     store.updateThread(threadId, { modelId: wantModel });
 
-    let agent = state.agents.get(threadId);
+    let agent = globalAgents.get(threadId);
     // 模型/推理强度切换：停掉旧 agent
     if (
       agent &&
       agent.isReady() &&
       (agent.getModel() !== wantModel || (agent.getEffort() || null) !== wantEffort)
     ) {
-      send(state.ws, "agent_log", {
+      broadcast("agent_log", {
         threadId,
         level: "info",
-        text: `切换模型/推理 ${agent.getModel()}${agent.getEffort() ? "@" + agent.getEffort() : ""} → ${wantModel}${wantEffort ? "@" + wantEffort : ""}`,
+        text: `切换模型/推理 ${agent.getModel()} → ${wantModel}`,
       });
       await agent.stop();
-      state.agents.delete(threadId);
+      globalAgents.delete(threadId);
       agent = undefined;
     }
 
@@ -819,36 +837,39 @@ function main() {
         effort: wantEffort,
       });
       agent = next;
-      state.agents.set(threadId, next);
+      globalAgents.set(threadId, next);
 
-      // 注意：update 里要取「当前正在流式」的最后一条 assistant，不能闭包第一次的 asstId
-      agent.on("log", (log) => send(state.ws, "agent_log", { threadId, ...log }));
+      // 事件一律 broadcast，刷新页面后仍能收到
+      agent.on("log", (log) => broadcast("agent_log", { threadId, ...log }));
       agent.on("exit", (info) => {
-        state.agents.delete(threadId);
+        globalAgents.delete(threadId);
         const live = store.getThread(threadId);
         if (live?.status === "running") {
+          const sig = info?.signal ? ` signal=${info.signal}` : "";
+          const code = info?.code != null ? ` code=${info.code}` : "";
+          const friendly =
+            info?.signal === "SIGTERM" || info?.signal === "SIGKILL"
+              ? "Agent 被停止（SIGTERM）。若非手动点停止，可能是旧逻辑在断线时杀进程——请更新后重试。"
+              : `Agent 进程退出${code}${sig}`;
           const messages = live.messages.map((m) =>
             m.role === "assistant" && m.status === "streaming"
-              ? {
-                  ...m,
-                  status: "error" as const,
-                  error: `Agent 进程退出 code=${info?.code}`,
-                }
+              ? { ...m, status: "error" as const, error: friendly }
               : m
           );
           store.updateThread(threadId, { status: "idle", messages });
-          send(state.ws, "thread_status", { threadId, status: "idle" });
+          broadcast("thread_status", { threadId, status: "idle" });
+          broadcast("error", { threadId, message: friendly });
         }
-        send(state.ws, "agent_log", {
+        broadcast("agent_log", {
           threadId,
           level: "exit",
           text: `agent 退出 code=${info?.code} signal=${info?.signal}`,
         });
       });
-      agent.on("usage", (u) => applyUsage(state, threadId, u));
+      agent.on("usage", (u) => applyUsage(threadId, u));
       agent.on("ready", (info: { contextSize?: number; modelId?: string }) => {
         if (info.contextSize) {
-          applyUsage(state, threadId, {
+          applyUsage(threadId, {
             phase: "stream",
             contextSize: info.contextSize,
             modelId: info.modelId,
@@ -859,7 +880,6 @@ function main() {
       agent.on("update", (update) => {
         const live = store.getThread(threadId);
         if (!live) return;
-        // 取最后一条 streaming assistant
         const msg = [...live.messages]
           .reverse()
           .find((m) => m.role === "assistant" && m.status === "streaming");
@@ -869,11 +889,11 @@ function main() {
         if (su === "agent_message_chunk") {
           const chunk = update.content?.text || "";
           msg.text += chunk;
-          send(state.ws, "chunk", { threadId, messageId: msg.id, kind: "text", text: chunk });
+          broadcast("chunk", { threadId, messageId: msg.id, kind: "text", text: chunk });
         } else if (su === "agent_thought_chunk") {
           const chunk = update.content?.text || "";
           msg.thoughts += chunk;
-          send(state.ws, "chunk", {
+          broadcast("chunk", {
             threadId,
             messageId: msg.id,
             kind: "thought",
@@ -892,7 +912,7 @@ function main() {
             ts: new Date().toISOString(),
           };
           msg.tools.push(tool);
-          send(state.ws, "tool", { threadId, messageId: msg.id, tool, action: "start" });
+          broadcast("tool", { threadId, messageId: msg.id, tool, action: "start" });
         } else if (su === "tool_call_update") {
           const tool =
             msg.tools.find((t) => t.id === update.toolCallId) ||
@@ -901,7 +921,7 @@ function main() {
             if (update.status) tool.status = update.status;
             if (update.rawOutput !== undefined) tool.output = update.rawOutput;
             if (update.content !== undefined) tool.output = update.content;
-            send(state.ws, "tool", { threadId, messageId: msg.id, tool, action: "update" });
+            broadcast("tool", { threadId, messageId: msg.id, tool, action: "update" });
           }
         } else if (su === "plan") {
           msg.plan = ((update.entries || []) as Array<{ content?: string; status?: string }>).map(
@@ -910,7 +930,7 @@ function main() {
               status: e.status,
             })
           );
-          send(state.ws, "plan", { threadId, messageId: msg.id, plan: msg.plan });
+          broadcast("plan", { threadId, messageId: msg.id, plan: msg.plan });
         }
         store.replaceMessages(threadId, live.messages);
       });
@@ -918,27 +938,27 @@ function main() {
       try {
         await agent.start();
         store.updateThread(threadId, { agentSessionId: agent.getSessionId() });
-        send(state.ws, "agent_ready", {
+        broadcast("agent_ready", {
           threadId,
           sessionId: agent.getSessionId(),
           model: wantModel,
         });
       } catch (e) {
-        msgFail(state, threadId, asstId, `启动 Agent 失败: ${e}`);
+        globalAgents.delete(threadId);
+        msgFail(threadId, asstId, `启动 Agent 失败: ${e}`);
         return;
       }
-    } else {
-      // 已有 agent：仍监听 usage（handler 已在创建时挂过）
-      agent.removeAllListeners("usage");
-      agent.on("usage", (u) => applyUsage(state, threadId, u));
     }
 
     try {
-      // 从模型缓存补上下文窗口
       const models = await listModels().catch(() => null);
       const m = models?.models.find((x) => x.id === wantModel);
       if (m?.context_window) {
-        applyUsage(state, threadId, { phase: "stream", contextSize: m.context_window, modelId: wantModel });
+        applyUsage(threadId, {
+          phase: "stream",
+          contextSize: m.context_window,
+          modelId: wantModel,
+        });
       }
 
       await agent.prompt(text.trim());
@@ -949,20 +969,26 @@ function main() {
         store.replaceMessages(threadId, live!.messages);
       }
       store.updateThread(threadId, { status: "idle" });
-      send(state.ws, "message_done", {
+      broadcast("message_done", {
         threadId,
         messageId: asstId,
-        usage: state.usage.get(threadId) || null,
+        usage: globalUsage.get(threadId) || null,
       });
-      send(state.ws, "thread_status", { threadId, status: "idle" });
+      broadcast("thread_status", { threadId, status: "idle" });
       const git = await gitStatus(project.cwd);
-      send(state.ws, "git", { projectId: project.id, ...git });
+      broadcast("git", { projectId: project.id, ...git });
     } catch (e) {
-      msgFail(state, threadId, asstId, String(e));
+      const err = String(e);
+      // 被取消/SIGTERM 时别刷吓人错误
+      if (/SIGTERM|已停止|cancel/i.test(err)) {
+        msgFail(threadId, asstId, "任务已停止");
+      } else {
+        msgFail(threadId, asstId, err);
+      }
     }
   }
 
-  function msgFail(state: ClientState, threadId: string, asstId: string, error: string) {
+  function msgFail(threadId: string, asstId: string, error: string) {
     console.error("[prompt fail]", error);
     const live = store.getThread(threadId);
     const msg = live?.messages.find((m) => m.id === asstId);
@@ -971,9 +997,9 @@ function main() {
       msg.error = error;
       store.replaceMessages(threadId, live!.messages);
     }
-    store.updateThread(threadId, { status: "error" });
-    send(state.ws, "error", { threadId, messageId: asstId, message: error });
-    send(state.ws, "thread_status", { threadId, status: "error" });
+    store.updateThread(threadId, { status: "idle" });
+    broadcast("error", { threadId, messageId: asstId, message: error });
+    broadcast("thread_status", { threadId, status: "idle" });
   }
 
   server.listen(PORT, "0.0.0.0", () => {
