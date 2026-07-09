@@ -260,10 +260,12 @@ export class AcpClient extends EventEmitter {
     }
   }
 
-  private request(method: string, params: unknown): Promise<unknown> {
+  private request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
     if (!this.proc) return Promise.reject(new Error("agent 未启动"));
     const id = this.nextId++;
     const payload = { jsonrpc: "2.0", id, method, params };
+    const defaultTimeout = method === "session/prompt" ? 15 * 60_000 : 60_000;
+    const timeout = timeoutMs ?? defaultTimeout;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       try {
@@ -272,24 +274,31 @@ export class AcpClient extends EventEmitter {
         this.pending.delete(id);
         reject(e as Error);
       }
-      // Safety timeout 10 min for long agent turns only applied at prompt level
-      if (method !== "session/prompt") {
-        setTimeout(() => {
-          if (this.pending.has(id)) {
-            this.pending.delete(id);
-            reject(new Error(`RPC 超时: ${method}`));
-          }
-        }, 60_000);
-      }
+      setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(
+            new Error(
+              method === "session/prompt"
+                ? `Agent 响应超时（${Math.round(timeout / 60000)} 分钟）。可点停止后重试。`
+                : `RPC 超时: ${method}`
+            )
+          );
+        }
+      }, timeout);
     });
   }
 
-  async prompt(text: string): Promise<any> {
+  async prompt(text: string, timeoutMs?: number): Promise<any> {
     if (!this.sessionId) throw new Error("无活动会话");
-    return this.request("session/prompt", {
-      sessionId: this.sessionId,
-      prompt: [{ type: "text", text }],
-    });
+    return this.request(
+      "session/prompt",
+      {
+        sessionId: this.sessionId,
+        prompt: [{ type: "text", text }],
+      },
+      timeoutMs
+    );
   }
 
   async cancel(): Promise<void> {

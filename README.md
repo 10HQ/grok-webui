@@ -32,7 +32,7 @@ Browser-based workspace for Grok: projects, tasks, streaming chat, tool cards, d
 
 技术栈 / Stack: **Node.js + Express + WebSocket + React (Vite)**，通过 `grok agent stdio`（ACP）驱动本机 Grok。
 
-版本 / Version: **1.2.0**
+版本 / Version: **1.3.0**
 
 ---
 
@@ -125,13 +125,19 @@ npm run start -w server
 
 ---
 
-## Changelog 更新摘要 (1.2)
+## Changelog
 
+### 1.3.0
+- Robust WebSocket: exponential backoff, heartbeat, offline queue  
+- Agent prompt timeout (15 min) + disconnect unlocks stuck `running`  
+- Toast notifications; project/thread filters  
+- Memoized messages; typing indicator; usage panel component  
+- Force stop / force idle recovery  
+
+### 1.2.0
 - Settings: theme, reasoning effort, auto-scroll, logs  
-- Token usage bar; model picker (no OS select glitches)  
-- @file mention, export MD, copy message, delete project/thread  
-- GitHub clone/push, plugins marketplace, voice STT  
-- MIT license
+- Token usage; model picker; @file; export MD; copy; delete  
+- GitHub clone/push, plugins, voice STT, MIT license
 
 ## License 许可
 

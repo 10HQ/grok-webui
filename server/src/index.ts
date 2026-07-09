@@ -49,17 +49,19 @@ function main() {
       res.json({
         ok: true,
         name: "grok-webui",
-        version: "1.0.0",
+        version: "1.3.0",
         model: process.env.GROK_MODEL || defaultId,
         port: PORT,
+        uptime: process.uptime(),
       });
     } catch {
       res.json({
         ok: true,
         name: "grok-webui",
-        version: "1.0.0",
+        version: "1.3.0",
         model: process.env.GROK_MODEL || "grok-4.5",
         port: PORT,
+        uptime: process.uptime(),
       });
     }
   });
@@ -624,6 +626,23 @@ function main() {
     }
   }
 
+  // 启动时把上次崩溃遗留的 running 任务清掉
+  try {
+    for (const t of store.listProjects().flatMap((p) => store.listThreads(p.id))) {
+      if (t.status === "running") {
+        const messages = t.messages.map((m) =>
+          m.role === "assistant" && m.status === "streaming"
+            ? { ...m, status: "error" as const, error: "服务重启，任务已中断" }
+            : m
+        );
+        store.updateThread(t.id, { status: "idle", messages });
+        console.log(`[grok-webui] 重置卡住的任务: ${t.id} ${t.title}`);
+      }
+    }
+  } catch (e) {
+    console.error("[grok-webui] 重置 running 任务失败", e);
+  }
+
   wss.on("connection", (ws) => {
     const state: ClientState = { ws, agents: new Map(), usage: new Map() };
     send(ws, "hello", {
@@ -651,7 +670,50 @@ function main() {
         if (msg.type === "cancel") {
           const threadId = msg.payload?.threadId as string;
           const agent = state.agents.get(threadId);
-          if (agent) await agent.cancel();
+          if (agent) {
+            try {
+              await agent.cancel();
+            } catch {
+              /* ignore */
+            }
+            try {
+              await agent.stop();
+            } catch {
+              /* ignore */
+            }
+            state.agents.delete(threadId);
+          }
+          const live = store.getThread(threadId);
+          if (live) {
+            const messages = live.messages.map((m) =>
+              m.role === "assistant" && m.status === "streaming"
+                ? { ...m, status: "error" as const, error: "已停止" }
+                : m
+            );
+            store.updateThread(threadId, { status: "idle", messages });
+          } else {
+            store.updateThread(threadId, { status: "idle" });
+          }
+          send(ws, "thread_status", { threadId, status: "idle" });
+          send(ws, "agent_log", {
+            threadId,
+            level: "info",
+            text: "任务已停止并解锁",
+          });
+        }
+
+        if (msg.type === "force_idle") {
+          const threadId = msg.payload?.threadId as string;
+          if (!threadId) return;
+          const agent = state.agents.get(threadId);
+          if (agent) {
+            try {
+              await agent.stop();
+            } catch {
+              /* ignore */
+            }
+            state.agents.delete(threadId);
+          }
           store.updateThread(threadId, { status: "idle" });
           send(ws, "thread_status", { threadId, status: "idle" });
         }
@@ -662,7 +724,19 @@ function main() {
     });
 
     ws.on("close", () => {
-      for (const [, agent] of state.agents) void agent.stop();
+      // 断开时结束本连接的 agent，并解锁对应任务（避免刷新后永久 running）
+      for (const [threadId, agent] of state.agents) {
+        void agent.stop();
+        const live = store.getThread(threadId);
+        if (live?.status === "running") {
+          const messages = live.messages.map((m) =>
+            m.role === "assistant" && m.status === "streaming"
+              ? { ...m, status: "error" as const, error: "连接断开，任务已中断" }
+              : m
+          );
+          store.updateThread(threadId, { status: "idle", messages });
+        }
+      }
       state.agents.clear();
     });
   });
@@ -751,6 +825,20 @@ function main() {
       agent.on("log", (log) => send(state.ws, "agent_log", { threadId, ...log }));
       agent.on("exit", (info) => {
         state.agents.delete(threadId);
+        const live = store.getThread(threadId);
+        if (live?.status === "running") {
+          const messages = live.messages.map((m) =>
+            m.role === "assistant" && m.status === "streaming"
+              ? {
+                  ...m,
+                  status: "error" as const,
+                  error: `Agent 进程退出 code=${info?.code}`,
+                }
+              : m
+          );
+          store.updateThread(threadId, { status: "idle", messages });
+          send(state.ws, "thread_status", { threadId, status: "idle" });
+        }
         send(state.ws, "agent_log", {
           threadId,
           level: "exit",

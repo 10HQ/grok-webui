@@ -1,5 +1,5 @@
 import type { RefObject } from "react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Markdown } from "./Markdown";
 import type { ThreadMessage } from "../types";
 import { Wrench, Brain, ListChecks, Copy, Check } from "lucide-react";
@@ -73,6 +73,89 @@ function CopyBtn({ text }: { text: string }) {
   );
 }
 
+const UserMsg = memo(function UserMsg({ text }: { text: string }) {
+  return (
+    <div className="msg msg-user">
+      <div className="bubble">
+        <div className="msg-toolbar">
+          <CopyBtn text={text} />
+        </div>
+        {text}
+      </div>
+    </div>
+  );
+});
+
+const AssistantMsg = memo(function AssistantMsg({ m }: { m: Extract<ThreadMessage, { role: "assistant" }> }) {
+  return (
+    <div className="msg msg-assistant">
+      <div className="label-row">
+        <div className="label">Grok · 助手</div>
+        {(m.text || m.thoughts) && (
+          <CopyBtn
+            text={[m.thoughts ? `思考:\n${m.thoughts}\n\n` : "", m.text || m.error || ""]
+              .join("")
+              .trim()}
+          />
+        )}
+      </div>
+
+      {m.thoughts && (
+        <details className="thought" open={m.status === "streaming" && !m.text}>
+          <summary>
+            <Brain size={12} style={{ display: "inline", marginRight: 6, verticalAlign: -1 }} />
+            思考过程
+          </summary>
+          <pre>{m.thoughts}</pre>
+        </details>
+      )}
+
+      {m.plan && m.plan.length > 0 && (
+        <div className="plan-box">
+          <h4>
+            <ListChecks size={12} style={{ display: "inline", marginRight: 6, verticalAlign: -1 }} />
+            执行计划
+          </h4>
+          <ol>
+            {m.plan.map((p, i) => (
+              <li key={i}>
+                {p.content}
+                {p.status ? ` · ${p.status}` : ""}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
+      {m.tools.length > 0 && (
+        <div className="tools">
+          {m.tools.map((t) => (
+            <ToolCard
+              key={t.id}
+              title={t.title}
+              status={t.status}
+              input={t.input}
+              output={t.output}
+              paths={t.paths}
+            />
+          ))}
+        </div>
+      )}
+
+      {m.text && <Markdown text={m.text} />}
+      {m.status === "streaming" && !m.text && (
+        <div className="typing">
+          <span />
+          <span />
+          <span />
+          正在生成…
+        </div>
+      )}
+      {m.status === "error" && <div className="err">{m.error || "执行出错"}</div>}
+    </div>
+  );
+});
+
 export function MessageList({
   messages,
   bottomRef,
@@ -84,82 +167,13 @@ export function MessageList({
 
   return (
     <>
-      {messages.map((m) => {
-        if (m.role === "user") {
-          return (
-            <div key={m.id} className="msg msg-user">
-              <div className="bubble">
-                <div className="msg-toolbar">
-                  <CopyBtn text={m.text} />
-                </div>
-                {m.text}
-              </div>
-            </div>
-          );
-        }
-        return (
-          <div key={m.id} className="msg msg-assistant">
-            <div className="label-row">
-              <div className="label">Grok · 助手</div>
-              {(m.text || m.thoughts) && (
-                <CopyBtn
-                  text={[m.thoughts ? `思考:\n${m.thoughts}\n\n` : "", m.text || m.error || ""]
-                    .join("")
-                    .trim()}
-                />
-              )}
-            </div>
-
-            {m.thoughts && (
-              <details className="thought">
-                <summary>
-                  <Brain size={12} style={{ display: "inline", marginRight: 6, verticalAlign: -1 }} />
-                  思考过程
-                </summary>
-                <pre>{m.thoughts}</pre>
-              </details>
-            )}
-
-            {m.plan && m.plan.length > 0 && (
-              <div className="plan-box">
-                <h4>
-                  <ListChecks size={12} style={{ display: "inline", marginRight: 6, verticalAlign: -1 }} />
-                  执行计划
-                </h4>
-                <ol>
-                  {m.plan.map((p, i) => (
-                    <li key={i}>
-                      {p.content}
-                      {p.status ? ` · ${p.status}` : ""}
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            )}
-
-            {m.tools.length > 0 && (
-              <div className="tools">
-                {m.tools.map((t) => (
-                  <ToolCard
-                    key={t.id}
-                    title={t.title}
-                    status={t.status}
-                    input={t.input}
-                    output={t.output}
-                    paths={t.paths}
-                  />
-                ))}
-              </div>
-            )}
-
-            {m.text && <Markdown text={m.text} />}
-            {m.status === "streaming" && !m.text && (
-              <div style={{ color: "var(--text-mute)", fontSize: 13 }}>正在生成…</div>
-            )}
-            {m.status === "error" && <div className="err">{m.error || "执行出错"}</div>}
-          </div>
-        );
-      })}
+      {messages.map((m) =>
+        m.role === "user" ? (
+          <UserMsg key={m.id} text={m.text} />
+        ) : (
+          <AssistantMsg key={m.id} m={m} />
+        )
+      )}
       <div ref={bottomRef} />
     </>
   );

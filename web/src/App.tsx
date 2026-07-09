@@ -37,6 +37,8 @@ import {
   loadSettings,
   type AppSettings,
 } from "./components/SettingsModal";
+import { UsagePanel } from "./components/UsagePanel";
+import { ToastHost, type ToastItem } from "./components/Toast";
 import type { GitFile, Project, Thread, ThreadMessage, TreeNode } from "./types";
 
 const SUGGESTIONS = [
@@ -123,11 +125,23 @@ export default function App() {
   const [customModel, setCustomModel] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [filterProj, setFilterProj] = useState("");
+  const [filterThread, setFilterThread] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const modelPickerRef = useRef<HTMLDivElement>(null);
 
   const activeModel = modelId || "grok-4.5";
+
+  const toast = useCallback((text: string, type: ToastItem["type"] = "info") => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-4), { id, type, text }]);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const {
     supported: speechOk,
@@ -155,6 +169,20 @@ export default function App() {
     () => projects.find((p) => p.id === projectId) || null,
     [projects, projectId]
   );
+
+  const filteredProjects = useMemo(() => {
+    const q = filterProj.trim().toLowerCase();
+    if (!q) return projects;
+    return projects.filter(
+      (p) => p.name.toLowerCase().includes(q) || p.cwd.toLowerCase().includes(q)
+    );
+  }, [projects, filterProj]);
+
+  const filteredThreads = useMemo(() => {
+    const q = filterThread.trim().toLowerCase();
+    if (!q) return threads;
+    return threads.filter((t) => t.title.toLowerCase().includes(q));
+  }, [threads, filterThread]);
 
   const refreshSide = useCallback(async (pid: string) => {
     try {
@@ -342,7 +370,9 @@ export default function App() {
     (ev: { type: string; payload: any }) => {
       const p = ev.payload || {};
       if (ev.type === "error") {
-        setErr(p.message || "未知错误");
+        const msg = p.message || "未知错误";
+        setErr(msg);
+        toast(msg, "error");
         return;
       }
       if (ev.type === "message" && p.threadId === threadId) {
@@ -428,25 +458,51 @@ export default function App() {
   const sendPrompt = async (text: string) => {
     const body = text.trim();
     if (!body || !threadId) return;
-    if (thread?.status === "running") return;
+    if (!connected) {
+      const msg = "后端未连接：请确认已启动 npm run dev，并刷新页面";
+      setErr(msg);
+      toast(msg, "error");
+      return;
+    }
+    if (thread?.status === "running") {
+      const msg = "任务仍在运行。请点「停止」或 Esc；卡住时点停止强制解锁。";
+      setErr(msg);
+      toast(msg, "error");
+      return;
+    }
     stopSpeech();
     setErr(null);
     setInput("");
+    setThread((prev) => (prev ? { ...prev, status: "running" } : prev));
     const ok = send("prompt", {
       threadId,
       text: body,
       model: activeModel,
       effort: settings.effort || undefined,
     });
-    if (!ok) setErr("WebSocket 未连接，请确认后端已启动");
+    if (!ok) {
+      setErr("WebSocket 未连接，请确认后端已启动并刷新");
+      setThread((prev) => (prev ? { ...prev, status: "idle" } : prev));
+    }
   };
 
   const cancel = () => {
-    if (threadId) send("cancel", { threadId });
+    if (!threadId) return;
+    send("cancel", { threadId });
+    // 本地立刻解锁，避免卡死在 running
+    setThread((prev) => (prev ? { ...prev, status: "idle" } : prev));
+    setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, status: "idle" } : t)));
+    setAgentLogs((prev) => [...prev, "[sys] 已请求停止 / 强制解锁"]);
   };
 
   const loadThread = async (id: string) => {
     const t = await api.getThread(id);
+    // 刷新后若仍显示 running 但无活跃 agent，本地先解锁（服务端启动也会重置）
+    if (t.status === "running") {
+      toast("检测到未结束任务，已本地解锁。若 Agent 仍在跑可点停止。", "info");
+      t.status = "idle";
+      send("force_idle", { threadId: id });
+    }
     setThread(t);
     setThreadId(t.id);
     setUsage(t.usage || null);
@@ -639,12 +695,13 @@ export default function App() {
 
   return (
     <div className={clsx("app", !showRight && "no-right")}>
+      <ToastHost items={toasts} onDismiss={dismissToast} />
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark">G</div>
           <div>
             <h1>Grok Code</h1>
-            <p>Grok 中文 Agent WebUI · v1.2</p>
+            <p>Grok 中文 Agent WebUI · v1.3</p>
           </div>
         </div>
 
@@ -694,8 +751,14 @@ export default function App() {
               </button>
             </div>
           </div>
+          <input
+            className="side-filter"
+            placeholder="筛选项目…"
+            value={filterProj}
+            onChange={(e) => setFilterProj(e.target.value)}
+          />
           <div className="list" style={{ maxHeight: 160 }}>
-            {projects.map((p) => (
+            {filteredProjects.map((p) => (
               <div
                 key={p.id}
                 className={clsx("list-item", projectId === p.id && "active")}
@@ -733,8 +796,14 @@ export default function App() {
               <Plus size={16} />
             </button>
           </div>
+          <input
+            className="side-filter"
+            placeholder="筛选任务…"
+            value={filterThread}
+            onChange={(e) => setFilterThread(e.target.value)}
+          />
           <div className="list">
-            {threads.map((t) => (
+            {filteredThreads.map((t) => (
               <div
                 key={t.id}
                 className={clsx("list-item", threadId === t.id && "active")}
@@ -808,55 +877,7 @@ export default function App() {
               {models.find((m) => m.id === activeModel)?.name || activeModel}
             </span>
           )}
-          <div
-            className="usage-panel"
-            title={
-              usage
-                ? [
-                    `上下文: ${usage.contextUsed} / ${usage.contextSize || "?"} tokens`,
-                    `本轮 输入 ${usage.lastInput} · 输出 ${usage.lastOutput} · 推理 ${usage.lastReasoning} · 缓存 ${usage.lastCached}`,
-                    `累计 输入 ${usage.sumInput} · 输出 ${usage.sumOutput} · 推理 ${usage.sumReasoning} · 缓存命中 ${usage.sumCached}`,
-                    `回合数 ${usage.turns}`,
-                  ].join("\n")
-                : "发送消息后显示 Token 用量"
-            }
-          >
-            <div className="usage-row">
-              <span className="usage-label">Token</span>
-              {usage ? (
-                <>
-                  <span className="usage-main">
-                    上下文 {fmtTok(usage.contextUsed)}
-                    {usage.contextSize ? ` / ${fmtTok(usage.contextSize)}` : ""}
-                    {contextPct != null ? ` (${contextPct}%)` : ""}
-                  </span>
-                  <span className="usage-sep">|</span>
-                  <span className="usage-sub">
-                    本轮 ↑{fmtTok(usage.lastInput)} ↓{fmtTok(usage.lastOutput)}
-                    {usage.lastReasoning ? ` 思${fmtTok(usage.lastReasoning)}` : ""}
-                  </span>
-                  <span className="usage-sep">|</span>
-                  <span className="usage-sub">
-                    累计 ↓{fmtTok(usage.sumOutput)} · {usage.turns} 轮
-                  </span>
-                </>
-              ) : (
-                <span className="usage-sub">用量：尚未统计</span>
-              )}
-            </div>
-            {usage && usage.contextSize > 0 && (
-              <div className="usage-bar">
-                <div
-                  className={clsx(
-                    "usage-bar-fill",
-                    contextPct != null && contextPct >= 85 && "hot",
-                    contextPct != null && contextPct >= 70 && contextPct < 85 && "warm"
-                  )}
-                  style={{ width: `${contextPct ?? 0}%` }}
-                />
-              </div>
-            )}
-          </div>
+          <UsagePanel usage={usage} />
           {threadId && (
             <button className="icon-btn" title="导出 Markdown" onClick={exportThread}>
               <DownloadIcon size={16} />
