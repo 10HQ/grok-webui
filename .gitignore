@@ -10,9 +10,11 @@ dist/
 
 # env & secrets
 .env
-.env.*
+.env.local
+.env.*.local
 *.pem
 *.key
+# keep .env.example
 
 # logs / test junk
 *.log
