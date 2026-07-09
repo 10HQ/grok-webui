@@ -33,3 +33,8 @@ Thumbs.db
 
 # local data
 .grok-webui/
+
+_page.html
+server-out.log
+server-err.log
+
