@@ -1,0 +1,32 @@
+# dependencies
+node_modules/
+**/node_modules/
+
+# build
+web/dist/
+server/dist/
+dist/
+
+# env & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# logs / test junk
+*.log
+test-acp.js
+test-usage.js
+.stdin_test.txt
+.stdout_test.txt
+.stderr_test.txt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# local data
+.grok-webui/

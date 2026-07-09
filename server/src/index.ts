@@ -1,0 +1,826 @@
+import express from "express";
+import cors from "cors";
+import http from "node:http";
+import path from "node:path";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer, type WebSocket } from "ws";
+import { randomUUID } from "node:crypto";
+import { store, type ThreadMessage, type ToolEvent } from "./store.js";
+import { AcpClient } from "./acp-client.js";
+import {
+  listTree,
+  readTextFile,
+  gitStatus,
+  gitDiff,
+  gitRemote,
+  gitCommit,
+  gitPush,
+  gitCommitAndPush,
+} from "./fs-api.js";
+import {
+  getGithubStatus,
+  listRepos,
+  cloneRepo,
+  defaultCloneParent,
+} from "./github.js";
+import * as plugins from "./plugins.js";
+import { listModels } from "./models.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 5200);
+const WEB_DIST = path.resolve(__dirname, "../../web/dist");
+
+function main() {
+  if (!fs.existsSync(path.join(WEB_DIST, "index.html"))) {
+    console.error("[grok-webui] 未找到前端构建产物 web/dist/index.html");
+    console.error("[grok-webui] 请先执行: npm run build -w web");
+    process.exit(1);
+  }
+
+  const app = express();
+  app.use(cors());
+  app.use(express.json({ limit: "4mb" }));
+
+  app.get("/api/health", async (_req, res) => {
+    try {
+      const { defaultId } = await listModels();
+      res.json({
+        ok: true,
+        name: "grok-webui",
+        version: "1.0.0",
+        model: process.env.GROK_MODEL || defaultId,
+        port: PORT,
+      });
+    } catch {
+      res.json({
+        ok: true,
+        name: "grok-webui",
+        version: "1.0.0",
+        model: process.env.GROK_MODEL || "grok-4.5",
+        port: PORT,
+      });
+    }
+  });
+
+  app.get("/api/models", async (_req, res) => {
+    try {
+      res.json(await listModels());
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/projects", (_req, res) => {
+    try {
+      res.json(store.listProjects());
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/projects", (req, res) => {
+    try {
+      const { name, cwd } = req.body || {};
+      if (!cwd || typeof cwd !== "string") {
+        res.status(400).json({ error: "需要 cwd（本机目录绝对路径）" });
+        return;
+      }
+      const resolved = path.resolve(cwd);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        res.status(400).json({ error: `目录不存在: ${resolved}` });
+        return;
+      }
+      res.json(store.addProject(name || path.basename(resolved), resolved));
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.delete("/api/projects/:id", (req, res) => {
+    try {
+      store.removeProject(req.params.id);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/projects/:id/threads", (req, res) => {
+    try {
+      res.json(store.listThreads(req.params.id));
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/projects/:id/threads", (req, res) => {
+    try {
+      const project = store.getProject(req.params.id);
+      if (!project) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      res.json(store.createThread(project.id, req.body?.title || "新任务"));
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/threads/:id", (req, res) => {
+    try {
+      const t = store.getThread(req.params.id);
+      if (!t) {
+        res.status(404).json({ error: "任务不存在" });
+        return;
+      }
+      res.json(t);
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.delete("/api/threads/:id", (req, res) => {
+    try {
+      const dataDir =
+        process.env.GROK_WEBUI_DATA ||
+        path.join(process.env.USERPROFILE || process.cwd(), ".grok-webui");
+      const dbPath = path.join(dataDir, "db.json");
+      const db = JSON.parse(fs.readFileSync(dbPath, "utf8"));
+      db.threads = (db.threads || []).filter((x: { id: string }) => x.id !== req.params.id);
+      fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/projects/:id/tree", (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      res.json({ cwd: p.cwd, tree: listTree(p.cwd, Number(req.query.depth || 3)) });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/projects/:id/file", (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      const rel = String(req.query.path || "");
+      if (!p || !rel) {
+        res.status(400).json({ error: "参数错误" });
+        return;
+      }
+      res.json({ path: rel, content: readTextFile(p.cwd, rel) });
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/projects/:id/git", async (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      res.json(await gitStatus(p.cwd));
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/projects/:id/diff", async (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      const file = req.query.path ? String(req.query.path) : undefined;
+      res.json({ diff: await gitDiff(p.cwd, file) });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/projects/:id/git/remote", async (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      res.json(await gitRemote(p.cwd));
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/projects/:id/git/commit", async (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      const message = String(req.body?.message || "").trim();
+      const paths = Array.isArray(req.body?.paths) ? req.body.paths.map(String) : undefined;
+      const result = await gitCommit(p.cwd, message, { paths });
+      res.json(result);
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/projects/:id/git/push", async (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      const result = await gitPush(p.cwd);
+      res.json(result);
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/projects/:id/git/commit-push", async (req, res) => {
+    try {
+      const p = store.getProject(req.params.id);
+      if (!p) {
+        res.status(404).json({ error: "项目不存在" });
+        return;
+      }
+      const message = String(req.body?.message || "").trim();
+      if (!message) {
+        res.status(400).json({ error: "需要 message（提交说明）" });
+        return;
+      }
+      const result = await gitCommitAndPush(p.cwd, message);
+      res.json(result);
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  // —— GitHub ——
+  app.get("/api/github/status", async (_req, res) => {
+    try {
+      res.json(await getGithubStatus());
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/github/repos", async (req, res) => {
+    try {
+      const page = Number(req.query.page || 1);
+      const query = req.query.q ? String(req.query.q) : undefined;
+      res.json(await listRepos({ page, query }));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/github/clone", async (req, res) => {
+    try {
+      const { clone_url, full_name, name, target_parent } = req.body || {};
+      if (!clone_url) {
+        res.status(400).json({ error: "需要 clone_url" });
+        return;
+      }
+      const parent = target_parent || defaultCloneParent();
+      const folder =
+        name ||
+        (full_name ? String(full_name).split("/").pop() : undefined) ||
+        undefined;
+      const { cwd } = await cloneRepo({
+        cloneUrl: String(clone_url),
+        targetDir: parent,
+        name: folder,
+      });
+      const projectName =
+        full_name || name || path.basename(cwd);
+      const project = store.addProject(String(projectName), cwd);
+      res.json({ project, cwd });
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/github/clone-parent", (_req, res) => {
+    res.json({ path: defaultCloneParent() });
+  });
+
+  // —— 插件（包装 grok plugin CLI）——
+  app.get("/api/plugins", async (_req, res) => {
+    try {
+      const [installed, available] = await Promise.all([
+        plugins.listInstalled(),
+        plugins.listAvailable().catch(() => [] as plugins.PluginItem[]),
+      ]);
+      res.json({ installed, available });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/plugins/available", async (_req, res) => {
+    try {
+      res.json({ plugins: await plugins.listAvailable() });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/plugins/details/:name", async (req, res) => {
+    try {
+      res.json(await plugins.pluginDetails(req.params.name));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/plugins/install", async (req, res) => {
+    try {
+      const source = String(req.body?.source || "").trim();
+      const trust = req.body?.trust !== false;
+      res.json(await plugins.installPlugin(source, trust));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/plugins/uninstall", async (req, res) => {
+    try {
+      const name = String(req.body?.name || "").trim();
+      res.json(await plugins.uninstallPlugin(name));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/plugins/enable", async (req, res) => {
+    try {
+      res.json(await plugins.enablePlugin(String(req.body?.name || "")));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/plugins/disable", async (req, res) => {
+    try {
+      res.json(await plugins.disablePlugin(String(req.body?.name || "")));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/plugins/update", async (req, res) => {
+    try {
+      const name = req.body?.name ? String(req.body.name) : undefined;
+      res.json(await plugins.updatePlugins(name));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/plugins/marketplace", async (_req, res) => {
+    try {
+      res.json({ sources: await plugins.marketplaceList() });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/plugins/marketplace/add", async (req, res) => {
+    try {
+      res.json(await plugins.marketplaceAdd(String(req.body?.url || "")));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/plugins/marketplace/remove", async (req, res) => {
+    try {
+      res.json(await plugins.marketplaceRemove(String(req.body?.url || "")));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  app.post("/api/plugins/marketplace/update", async (req, res) => {
+    try {
+      const name = req.body?.name ? String(req.body.name) : undefined;
+      res.json(await plugins.marketplaceUpdate(name));
+    } catch (e) {
+      res.status(400).json({ error: String(e) });
+    }
+  });
+
+  // 纯静态前端 — 无 Vite HMR，不会整页循环刷新
+  app.use(express.static(WEB_DIST, { index: false, maxAge: 0 }));
+  app.get("*", (req, res, next) => {
+    if (req.path.startsWith("/api") || req.path.startsWith("/ws")) return next();
+    if (req.method !== "GET" && req.method !== "HEAD") return next();
+    res.sendFile(path.join(WEB_DIST, "index.html"));
+  });
+
+  app.use(
+    (
+      err: Error,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      console.error("[api error]", err);
+      res.status(500).json({ error: err?.message || String(err) });
+    }
+  );
+
+  const server = http.createServer(app);
+
+  // 只用 noServer，手动处理 /ws upgrade，避免抢占其它连接
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on("upgrade", (req, socket, head) => {
+    const url = req.url || "";
+    if (!url.startsWith("/ws")) {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+  });
+
+  type UsageState = {
+    contextUsed: number;
+    contextSize: number;
+    lastInput: number;
+    lastOutput: number;
+    lastReasoning: number;
+    lastCached: number;
+    lastTotal: number;
+    sumInput: number;
+    sumOutput: number;
+    sumReasoning: number;
+    sumCached: number;
+    turns: number;
+    modelId?: string;
+  };
+
+  type ClientState = {
+    ws: WebSocket;
+    agents: Map<string, AcpClient>;
+    usage: Map<string, UsageState>; // threadId -> usage
+  };
+
+  function emptyUsage(contextSize = 0): UsageState {
+    return {
+      contextUsed: 0,
+      contextSize,
+      lastInput: 0,
+      lastOutput: 0,
+      lastReasoning: 0,
+      lastCached: 0,
+      lastTotal: 0,
+      sumInput: 0,
+      sumOutput: 0,
+      sumReasoning: 0,
+      sumCached: 0,
+      turns: 0,
+    };
+  }
+
+  function applyUsage(
+    state: ClientState,
+    threadId: string,
+    u: {
+      phase?: string;
+      totalTokens?: number;
+      inputTokens?: number;
+      outputTokens?: number;
+      cachedReadTokens?: number;
+      reasoningTokens?: number;
+      contextSize?: number;
+      modelId?: string;
+    }
+  ) {
+    let cur = state.usage.get(threadId);
+    if (!cur) {
+      cur = emptyUsage(u.contextSize || 0);
+      state.usage.set(threadId, cur);
+    }
+    if (u.contextSize && u.contextSize > 0) cur.contextSize = u.contextSize;
+    if (u.modelId) cur.modelId = u.modelId;
+    if (u.totalTokens != null) {
+      cur.contextUsed = u.totalTokens;
+      cur.lastTotal = u.totalTokens;
+    }
+    if (u.phase === "turn_end") {
+      if (u.inputTokens != null) {
+        cur.lastInput = u.inputTokens;
+        cur.sumInput += u.inputTokens;
+      }
+      if (u.outputTokens != null) {
+        cur.lastOutput = u.outputTokens;
+        cur.sumOutput += u.outputTokens;
+      }
+      if (u.reasoningTokens != null) {
+        cur.lastReasoning = u.reasoningTokens;
+        cur.sumReasoning += u.reasoningTokens;
+      }
+      if (u.cachedReadTokens != null) {
+        cur.lastCached = u.cachedReadTokens;
+        cur.sumCached += u.cachedReadTokens;
+      }
+      if (u.totalTokens != null) cur.contextUsed = u.totalTokens;
+      cur.turns += 1;
+    } else {
+      // stream：主要更新上下文占用
+      if (u.inputTokens != null) cur.lastInput = u.inputTokens;
+      if (u.outputTokens != null) cur.lastOutput = u.outputTokens;
+      if (u.reasoningTokens != null) cur.lastReasoning = u.reasoningTokens;
+      if (u.cachedReadTokens != null) cur.lastCached = u.cachedReadTokens;
+    }
+    send(state.ws, "usage", { threadId, usage: { ...cur } });
+  }
+
+  function send(ws: WebSocket, type: string, payload: unknown) {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify({ type, payload }));
+    }
+  }
+
+  wss.on("connection", (ws) => {
+    const state: ClientState = { ws, agents: new Map(), usage: new Map() };
+    send(ws, "hello", {
+      message: "已连接 Grok WebUI",
+      model: process.env.GROK_MODEL || "grok-4.5",
+    });
+
+    ws.on("message", async (raw) => {
+      let msg: { type: string; payload?: any };
+      try {
+        msg = JSON.parse(String(raw));
+      } catch {
+        send(ws, "error", { message: "无效 JSON" });
+        return;
+      }
+      try {
+        if (msg.type === "ping") {
+          send(ws, "pong", { t: Date.now() });
+          return;
+        }
+        if (msg.type === "prompt") {
+          await handlePrompt(state, msg.payload);
+          return;
+        }
+        if (msg.type === "cancel") {
+          const threadId = msg.payload?.threadId as string;
+          const agent = state.agents.get(threadId);
+          if (agent) await agent.cancel();
+          store.updateThread(threadId, { status: "idle" });
+          send(ws, "thread_status", { threadId, status: "idle" });
+        }
+      } catch (e) {
+        console.error("[ws]", e);
+        send(ws, "error", { message: String(e) });
+      }
+    });
+
+    ws.on("close", () => {
+      for (const [, agent] of state.agents) void agent.stop();
+      state.agents.clear();
+    });
+  });
+
+  async function handlePrompt(
+    state: ClientState,
+    payload: { threadId: string; text: string; model?: string }
+  ) {
+    const { threadId, text, model } = payload || {};
+    if (!threadId || !text?.trim()) {
+      send(state.ws, "error", { message: "缺少 threadId 或 text" });
+      return;
+    }
+
+    const thread = store.getThread(threadId);
+    if (!thread) {
+      send(state.ws, "error", { message: "任务不存在" });
+      return;
+    }
+    const project = store.getProject(thread.projectId);
+    if (!project) {
+      send(state.ws, "error", { message: "项目不存在" });
+      return;
+    }
+
+    const userMsg: ThreadMessage = {
+      id: randomUUID(),
+      role: "user",
+      text: text.trim(),
+      ts: new Date().toISOString(),
+    };
+    store.appendMessage(threadId, userMsg);
+    send(state.ws, "message", { threadId, message: userMsg });
+
+    const asstId = randomUUID();
+    const asstMsg: ThreadMessage = {
+      id: asstId,
+      role: "assistant",
+      text: "",
+      thoughts: "",
+      tools: [],
+      ts: new Date().toISOString(),
+      status: "streaming",
+    };
+    store.appendMessage(threadId, asstMsg);
+    store.updateThread(threadId, { status: "running" });
+    send(state.ws, "message", { threadId, message: asstMsg });
+    send(state.ws, "thread_status", { threadId, status: "running" });
+
+    const { defaultId } = await listModels().catch(() => ({
+      defaultId: process.env.GROK_MODEL || "grok-4.5",
+    }));
+    const wantModel = (model || process.env.GROK_MODEL || defaultId).trim();
+
+    let agent = state.agents.get(threadId);
+    // 模型切换：停掉旧 agent，用新模型开会话
+    if (agent && agent.isReady() && agent.getModel() !== wantModel) {
+      send(state.ws, "agent_log", {
+        threadId,
+        level: "info",
+        text: `切换模型 ${agent.getModel()} → ${wantModel}`,
+      });
+      await agent.stop();
+      state.agents.delete(threadId);
+      agent = undefined;
+    }
+
+    if (!agent || !agent.isReady()) {
+      if (agent) await agent.stop();
+      const next = new AcpClient({
+        cwd: project.cwd,
+        model: wantModel,
+        alwaysApprove: true,
+      });
+      agent = next;
+      state.agents.set(threadId, next);
+
+      // 注意：update 里要取「当前正在流式」的最后一条 assistant，不能闭包第一次的 asstId
+      agent.on("log", (log) => send(state.ws, "agent_log", { threadId, ...log }));
+      agent.on("exit", (info) => {
+        state.agents.delete(threadId);
+        send(state.ws, "agent_log", {
+          threadId,
+          level: "exit",
+          text: `agent 退出 code=${info?.code} signal=${info?.signal}`,
+        });
+      });
+      agent.on("usage", (u) => applyUsage(state, threadId, u));
+      agent.on("ready", (info: { contextSize?: number; modelId?: string }) => {
+        if (info.contextSize) {
+          applyUsage(state, threadId, {
+            phase: "stream",
+            contextSize: info.contextSize,
+            modelId: info.modelId,
+          });
+        }
+      });
+
+      agent.on("update", (update) => {
+        const live = store.getThread(threadId);
+        if (!live) return;
+        // 取最后一条 streaming assistant
+        const msg = [...live.messages]
+          .reverse()
+          .find((m) => m.role === "assistant" && m.status === "streaming");
+        if (!msg || msg.role !== "assistant") return;
+
+        const su = update.sessionUpdate;
+        if (su === "agent_message_chunk") {
+          const chunk = update.content?.text || "";
+          msg.text += chunk;
+          send(state.ws, "chunk", { threadId, messageId: msg.id, kind: "text", text: chunk });
+        } else if (su === "agent_thought_chunk") {
+          const chunk = update.content?.text || "";
+          msg.thoughts += chunk;
+          send(state.ws, "chunk", {
+            threadId,
+            messageId: msg.id,
+            kind: "thought",
+            text: chunk,
+          });
+        } else if (su === "tool_call") {
+          const tool: ToolEvent = {
+            id: update.toolCallId || randomUUID(),
+            title: update.title || update.kind || "工具调用",
+            kind: update.kind,
+            status: update.status || "running",
+            input: update.rawInput,
+            paths: (update.locations || []).map((l) => l.path || "").filter(Boolean),
+            ts: new Date().toISOString(),
+          };
+          msg.tools.push(tool);
+          send(state.ws, "tool", { threadId, messageId: msg.id, tool, action: "start" });
+        } else if (su === "tool_call_update") {
+          const tool =
+            msg.tools.find((t) => t.id === update.toolCallId) ||
+            msg.tools[msg.tools.length - 1];
+          if (tool) {
+            if (update.status) tool.status = update.status;
+            if (update.rawOutput !== undefined) tool.output = update.rawOutput;
+            if (update.content !== undefined) tool.output = update.content;
+            send(state.ws, "tool", { threadId, messageId: msg.id, tool, action: "update" });
+          }
+        } else if (su === "plan") {
+          msg.plan = (update.entries || []).map((e) => ({
+            content: e.content || "",
+            status: e.status,
+          }));
+          send(state.ws, "plan", { threadId, messageId: msg.id, plan: msg.plan });
+        }
+        store.replaceMessages(threadId, live.messages);
+      });
+
+      try {
+        await agent.start();
+        store.updateThread(threadId, { agentSessionId: agent.getSessionId() });
+        send(state.ws, "agent_ready", {
+          threadId,
+          sessionId: agent.getSessionId(),
+          model: wantModel,
+        });
+      } catch (e) {
+        msgFail(state, threadId, asstId, `启动 Agent 失败: ${e}`);
+        return;
+      }
+    } else {
+      // 已有 agent：仍监听 usage（handler 已在创建时挂过）
+      agent.removeAllListeners("usage");
+      agent.on("usage", (u) => applyUsage(state, threadId, u));
+    }
+
+    try {
+      // 从模型缓存补上下文窗口
+      const models = await listModels().catch(() => null);
+      const m = models?.models.find((x) => x.id === wantModel);
+      if (m?.context_window) {
+        applyUsage(state, threadId, { phase: "stream", contextSize: m.context_window, modelId: wantModel });
+      }
+
+      await agent.prompt(text.trim());
+      const live = store.getThread(threadId);
+      const msg = live?.messages.find((m) => m.id === asstId);
+      if (msg && msg.role === "assistant") {
+        msg.status = "done";
+        store.replaceMessages(threadId, live!.messages);
+      }
+      store.updateThread(threadId, { status: "idle" });
+      send(state.ws, "message_done", {
+        threadId,
+        messageId: asstId,
+        usage: state.usage.get(threadId) || null,
+      });
+      send(state.ws, "thread_status", { threadId, status: "idle" });
+      const git = await gitStatus(project.cwd);
+      send(state.ws, "git", { projectId: project.id, ...git });
+    } catch (e) {
+      msgFail(state, threadId, asstId, String(e));
+    }
+  }
+
+  function msgFail(state: ClientState, threadId: string, asstId: string, error: string) {
+    console.error("[prompt fail]", error);
+    const live = store.getThread(threadId);
+    const msg = live?.messages.find((m) => m.id === asstId);
+    if (msg && msg.role === "assistant") {
+      msg.status = "error";
+      msg.error = error;
+      store.replaceMessages(threadId, live!.messages);
+    }
+    store.updateThread(threadId, { status: "error" });
+    send(state.ws, "error", { threadId, messageId: asstId, message: error });
+    send(state.ws, "thread_status", { threadId, status: "error" });
+  }
+
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`[grok-webui] 就绪 → http://localhost:${PORT}`);
+    console.log(`[grok-webui] 模型: ${process.env.GROK_MODEL || "grok-4.5"}`);
+    console.log(
+      `[grok-webui] 数据: ${path.join(process.env.USERPROFILE || ".", ".grok-webui")}`
+    );
+  });
+}
+
+main();
