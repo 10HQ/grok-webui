@@ -38,3 +38,10 @@ _page.html
 server-out.log
 server-err.log
 
+# local probes / temp scripts
+_probe*
+_check*.js
+_unlock.js
+_ws_test*.js
+*.patched.py
+

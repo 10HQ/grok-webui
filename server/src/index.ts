@@ -6,7 +6,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { randomUUID } from "node:crypto";
-import { store, type ThreadMessage, type ToolEvent } from "./store.js";
+import { store, type ThreadMessage, type TimelineItem, type ToolEvent } from "./store.js";
 import { AcpClient } from "./acp-client.js";
 import {
   listTree,
@@ -49,7 +49,7 @@ function main() {
       res.json({
         ok: true,
         name: "grok-webui",
-        version: "1.3.0",
+        version: "1.6.0",
         model: process.env.GROK_MODEL || defaultId,
         port: PORT,
         uptime: process.uptime(),
@@ -58,7 +58,7 @@ function main() {
       res.json({
         ok: true,
         name: "grok-webui",
-        version: "1.3.0",
+        version: "1.6.0",
         model: process.env.GROK_MODEL || "grok-4.5",
         port: PORT,
         uptime: process.uptime(),
@@ -589,6 +589,9 @@ function main() {
     }
   }
 
+  /** 每线程本轮开始时的上下文占用，用于没有 input/output 明细时估算 */
+  const turnStartTokens = new Map<string, number>();
+
   function applyUsage(
     threadId: string,
     u: {
@@ -600,6 +603,8 @@ function main() {
       reasoningTokens?: number;
       contextSize?: number;
       modelId?: string;
+      /** 无官方明细时，用助手回复长度估算输出 token */
+      estimateOutputFromChars?: number;
     }
   ) {
     let cur = globalUsage.get(threadId);
@@ -614,13 +619,29 @@ function main() {
       cur.lastTotal = u.totalTokens;
     }
     if (u.phase === "turn_end") {
-      if (u.inputTokens != null) {
-        cur.lastInput = u.inputTokens;
-        cur.sumInput += u.inputTokens;
+      let input = u.inputTokens;
+      let output = u.outputTokens;
+      // ACP 往往只给 totalTokens：用「本轮上下文起点 + 回复字符估算」补明细
+      if (output == null && u.estimateOutputFromChars != null && u.estimateOutputFromChars > 0) {
+        output = Math.max(1, Math.ceil(u.estimateOutputFromChars / 4));
       }
-      if (u.outputTokens != null) {
-        cur.lastOutput = u.outputTokens;
-        cur.sumOutput += u.outputTokens;
+      if (input == null) {
+        const start = turnStartTokens.get(threadId);
+        if (start != null && cur.contextUsed > 0) {
+          // 起点≈本轮 prompt 侧占用；终点-起点 里含输出与工具结果
+          input = start;
+          if (output == null && cur.contextUsed >= start) {
+            output = Math.max(0, cur.contextUsed - start);
+          }
+        }
+      }
+      if (input != null) {
+        cur.lastInput = input;
+        cur.sumInput += input;
+      }
+      if (output != null) {
+        cur.lastOutput = output;
+        cur.sumOutput += output;
       }
       if (u.reasoningTokens != null) {
         cur.lastReasoning = u.reasoningTokens;
@@ -632,6 +653,7 @@ function main() {
       }
       if (u.totalTokens != null) cur.contextUsed = u.totalTokens;
       cur.turns += 1;
+      turnStartTokens.delete(threadId);
     } else {
       if (u.inputTokens != null) cur.lastInput = u.inputTokens;
       if (u.outputTokens != null) cur.lastOutput = u.outputTokens;
@@ -825,11 +847,17 @@ function main() {
       text: "",
       thoughts: "",
       tools: [],
+      timeline: [],
       ts: new Date().toISOString(),
       status: "streaming",
     };
     store.appendMessage(threadId, asstMsg);
     store.updateThread(threadId, { status: "running" });
+    // 记录本轮开始时上下文，供结束后估算输入/输出
+    {
+      const curU = globalUsage.get(threadId);
+      turnStartTokens.set(threadId, curU?.contextUsed ?? 0);
+    }
     broadcast("message", { threadId, message: asstMsg });
     broadcast("thread_status", { threadId, status: "running" });
 
@@ -914,14 +942,29 @@ function main() {
           .find((m) => m.role === "assistant" && m.status === "streaming");
         if (!msg || msg.role !== "assistant") return;
 
+        if (!msg.timeline) msg.timeline = [];
+        const tl = msg.timeline as TimelineItem[];
+
+        const pushOrAppend = (kind: "thought" | "text", chunk: string) => {
+          if (!chunk) return;
+          const last = tl[tl.length - 1];
+          if (last && last.kind === kind) {
+            last.text += chunk;
+          } else {
+            tl.push({ id: randomUUID(), kind, text: chunk });
+          }
+        };
+
         const su = update.sessionUpdate;
         if (su === "agent_message_chunk") {
           const chunk = update.content?.text || "";
           msg.text += chunk;
+          pushOrAppend("text", chunk);
           broadcast("chunk", { threadId, messageId: msg.id, kind: "text", text: chunk });
         } else if (su === "agent_thought_chunk") {
           const chunk = update.content?.text || "";
           msg.thoughts += chunk;
+          pushOrAppend("thought", chunk);
           broadcast("chunk", {
             threadId,
             messageId: msg.id,
@@ -941,6 +984,7 @@ function main() {
             ts: new Date().toISOString(),
           };
           msg.tools.push(tool);
+          tl.push({ id: randomUUID(), kind: "tool", toolId: tool.id });
           broadcast("tool", { threadId, messageId: msg.id, tool, action: "start" });
         } else if (su === "tool_call_update") {
           const tool =
@@ -959,6 +1003,12 @@ function main() {
               status: e.status,
             })
           );
+          const last = tl[tl.length - 1];
+          if (last && last.kind === "plan") {
+            last.entries = msg.plan;
+          } else {
+            tl.push({ id: randomUUID(), kind: "plan", entries: msg.plan });
+          }
           broadcast("plan", { threadId, messageId: msg.id, plan: msg.plan });
         }
         store.replaceMessages(threadId, live.messages);
@@ -997,6 +1047,18 @@ function main() {
         msg.status = "done";
         store.replaceMessages(threadId, live!.messages);
       }
+      // 若 ACP 未在 result._meta 里触发 turn_end，这里补一刀（避免 turns/IO 一直 0）
+      if (turnStartTokens.has(threadId)) {
+        const cur = globalUsage.get(threadId);
+        const textLen =
+          (msg && msg.role === "assistant" ? (msg.text || "").length : 0) +
+          (msg && msg.role === "assistant" ? (msg.thoughts || "").length : 0);
+        applyUsage(threadId, {
+          phase: "turn_end",
+          totalTokens: cur?.contextUsed,
+          estimateOutputFromChars: textLen || undefined,
+        });
+      }
       store.updateThread(threadId, { status: "idle" });
       broadcast("message_done", {
         threadId,
@@ -1030,6 +1092,23 @@ function main() {
     broadcast("error", { threadId, messageId: asstId, message: error });
     broadcast("thread_status", { threadId, status: "idle" });
   }
+
+  const shutdown = () => {
+    try {
+      store.flush();
+    } catch {
+      /* ignore */
+    }
+  };
+  process.on("exit", shutdown);
+  process.on("SIGINT", () => {
+    shutdown();
+    process.exit(0);
+  });
+  process.on("SIGTERM", () => {
+    shutdown();
+    process.exit(0);
+  });
 
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`[grok-webui] 就绪 → http://localhost:${PORT}`);

@@ -86,9 +86,44 @@ export class AcpClient extends EventEmitter {
   }
 
   async start(): Promise<void> {
-    if (this.proc) return;
+    if (this.proc && this.ready) return;
 
     const bin = findGrokBin();
+    const fs = await import("node:fs");
+    if (!fs.existsSync(bin)) {
+      throw new Error(
+        `未找到 Grok CLI：${bin}\n请确认已安装 grok，或设置环境变量 GROK_BIN`
+      );
+    }
+
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        if (this.proc) await this.stop();
+        await this.startOnce(bin);
+        return;
+      } catch (e) {
+        lastErr = e;
+        this.emit("log", {
+          level: "warn",
+          text: `Agent 启动失败 (${attempt}/2): ${e instanceof Error ? e.message : String(e)}`,
+        });
+        try {
+          await this.stop();
+        } catch {
+          /* ignore */
+        }
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+    }
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error(`启动 Agent 失败: ${String(lastErr)}`);
+  }
+
+  private async startOnce(bin: string): Promise<void> {
     const args = ["agent", "--model", this.model];
     if (this.alwaysApprove) args.push("--always-approve");
     if (this.effort) {
@@ -108,6 +143,10 @@ export class AcpClient extends EventEmitter {
       this.emit("log", { level: "stderr", text });
     });
 
+    this.proc.on("error", (err) => {
+      this.emit("log", { level: "error", text: `spawn error: ${err.message}` });
+    });
+
     this.proc.on("exit", (code, signal) => {
       this.ready = false;
       for (const [, p] of this.pending) {
@@ -123,19 +162,28 @@ export class AcpClient extends EventEmitter {
     this.rl = createInterface({ input: this.proc.stdout });
     this.rl.on("line", (line) => this.onLine(line));
 
-    await this.request("initialize", {
-      protocolVersion: 1,
-      clientInfo: { name: "grok-webui", version: "1.0.0" },
-      clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: true },
-        terminal: true,
+    // initialize / session/new 冷启动可能较慢，给足时间并单独超时
+    await this.request(
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientInfo: { name: "grok-webui", version: "1.5.0" },
+        clientCapabilities: {
+          fs: { readTextFile: true, writeTextFile: true },
+          terminal: true,
+        },
       },
-    });
+      120_000
+    );
 
-    const result = (await this.request("session/new", {
-      cwd: this.cwd,
-      mcpServers: [],
-    })) as {
+    const result = (await this.request(
+      "session/new",
+      {
+        cwd: this.cwd,
+        mcpServers: [],
+      },
+      90_000
+    )) as {
       sessionId?: string;
       models?: {
         currentModelId?: string;
@@ -149,22 +197,41 @@ export class AcpClient extends EventEmitter {
     this.sessionId = result.sessionId;
     this.ready = true;
 
-    // 上下文窗口上限
     let contextSize = 0;
     const cur = result.models?.currentModelId;
     const am = result.models?.availableModels || [];
     const hit = am.find((m) => m.modelId === cur) || am[0];
     if (hit?._meta?.totalContextTokens) contextSize = hit._meta.totalContextTokens;
     this.emit("ready", { sessionId: this.sessionId, contextSize, modelId: cur || this.model });
+    this.emit("log", {
+      level: "info",
+      text: `Agent 就绪 model=${cur || this.model} session=${this.sessionId.slice(0, 8)}…`,
+    });
   }
 
   private emitUsageFromMeta(meta: any, phase: "stream" | "turn_end") {
     if (!meta || typeof meta !== "object") return;
-    const totalTokens = num(meta.totalTokens);
-    const inputTokens = num(meta.inputTokens);
-    const outputTokens = num(meta.outputTokens);
-    const cachedReadTokens = num(meta.cachedReadTokens);
-    const reasoningTokens = num(meta.reasoningTokens);
+    // Grok ACP 流式 _meta 通常只有 totalTokens（上下文占用）。
+    // 明细字段兼容多种命名；真正的 prompt/completion 多在 agent 内部日志，不进 ACP。
+    const totalTokens =
+      num(meta.totalTokens) ?? num(meta.total_tokens) ?? num(meta.used) ?? num(meta.contextTokens);
+    const inputTokens =
+      num(meta.inputTokens) ??
+      num(meta.input_tokens) ??
+      num(meta.promptTokens) ??
+      num(meta.prompt_tokens);
+    const outputTokens =
+      num(meta.outputTokens) ??
+      num(meta.output_tokens) ??
+      num(meta.completionTokens) ??
+      num(meta.completion_tokens);
+    const cachedReadTokens =
+      num(meta.cachedReadTokens) ??
+      num(meta.cached_read_tokens) ??
+      num(meta.cachedPromptTokens) ??
+      num(meta.cached_prompt_tokens);
+    const reasoningTokens =
+      num(meta.reasoningTokens) ?? num(meta.reasoning_tokens) ?? num(meta.thinkingTokens);
     if (
       totalTokens == null &&
       inputTokens == null &&
@@ -264,7 +331,12 @@ export class AcpClient extends EventEmitter {
     if (!this.proc) return Promise.reject(new Error("agent 未启动"));
     const id = this.nextId++;
     const payload = { jsonrpc: "2.0", id, method, params };
-    const defaultTimeout = method === "session/prompt" ? 15 * 60_000 : 60_000;
+    const defaultTimeout =
+      method === "session/prompt"
+        ? 15 * 60_000
+        : method === "initialize" || method === "session/new"
+          ? 120_000
+          : 60_000;
     const timeout = timeoutMs ?? defaultTimeout;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -277,11 +349,13 @@ export class AcpClient extends EventEmitter {
       setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
+          const mins = Math.round(timeout / 60000);
+          const secs = Math.round(timeout / 1000);
           reject(
             new Error(
               method === "session/prompt"
-                ? `Agent 响应超时（${Math.round(timeout / 60000)} 分钟）。可点停止后重试。`
-                : `RPC 超时: ${method}`
+                ? `Agent 响应超时（${mins} 分钟）。可点停止后重试。`
+                : `RPC 超时: ${method}（${secs}s）。可重试；若反复失败请检查 grok CLI / 网络 / 登录态。`
             )
           );
         }

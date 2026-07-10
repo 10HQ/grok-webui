@@ -17,6 +17,13 @@ export type ToolEvent = {
   ts: string;
 };
 
+/** 按发生顺序的流式片段 */
+export type TimelineItem =
+  | { id: string; kind: "thought"; text: string }
+  | { id: string; kind: "text"; text: string }
+  | { id: string; kind: "tool"; toolId: string }
+  | { id: string; kind: "plan"; entries: Array<{ content: string; status?: string }> };
+
 export type ThreadMessage =
   | { id: string; role: "user"; text: string; ts: string }
   | {
@@ -26,6 +33,7 @@ export type ThreadMessage =
       thoughts: string;
       tools: ToolEvent[];
       plan?: Array<{ content: string; status?: string }>;
+      timeline?: TimelineItem[];
       ts: string;
       status: "streaming" | "done" | "error";
       error?: string;

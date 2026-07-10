@@ -5,6 +5,8 @@ export type AppSettings = {
   effort: "" | "low" | "medium" | "high";
   showLogs: boolean;
   autoScroll: boolean;
+  /** 默认展开思考过程 */
+  expandThoughts: boolean;
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -12,6 +14,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   effort: "high",
   showLogs: false,
   autoScroll: true,
+  expandThoughts: true,
 };
 
 export function loadSettings(): AppSettings {
@@ -91,18 +94,46 @@ export function SettingsModal({
           自动滚到最新消息 Auto-scroll
         </label>
 
+        <label className="settings-check">
+          <input
+            type="checkbox"
+            checked={value.expandThoughts !== false}
+            onChange={(e) => set("expandThoughts", e.target.checked)}
+          />
+          默认展开思考过程 Show thinking by default
+        </label>
+
         <div className="settings-help">
           <div>快捷键 Shortcuts</div>
           <ul>
             <li>
-              <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 发送 Send
+              <kbd>Enter</kbd> / <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 发送
             </li>
             <li>
-              <kbd>Esc</kbd> 停止生成 Stop
+              <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行
             </li>
             <li>
-              输入 <code>@</code> 引用项目文件 Mention files
+              <kbd>Esc</kbd> 停止生成
             </li>
+            <li>
+              <kbd>Ctrl</kbd>+<kbd>N</kbd> 新建任务
+            </li>
+            <li>
+              <kbd>Ctrl</kbd>+<kbd>L</kbd> 聚焦输入框
+            </li>
+            <li>
+              <kbd>Ctrl</kbd>+<kbd>/</kbd> 打开设置
+            </li>
+            <li>
+              <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> 日志面板
+            </li>
+            <li>
+              <kbd>Ctrl</kbd>+<kbd>F</kbd> 搜索本任务消息
+            </li>
+            <li>
+              输入 <code>@</code> 引用项目文件
+            </li>
+            <li>双击任务标题可重命名 · 输入草稿自动保存</li>
           </ul>
         </div>
 

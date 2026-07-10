@@ -1,6 +1,6 @@
 {
   "name": "grok-webui",
-  "version": "1.3.0",
+  "version": "1.6.0",
   "private": true,
   "description": "Grok Code WebUI — Chinese agent coding interface for Grok",
   "scripts": {

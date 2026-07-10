@@ -22,6 +22,7 @@ export function UsagePanel({ usage }: { usage: UsageState | null }) {
     usage && usage.contextSize > 0
       ? contextPct(usage.contextUsed, usage.contextSize)
       : null;
+  const hasIo = !!usage && (usage.lastInput > 0 || usage.lastOutput > 0 || usage.sumOutput > 0);
 
   return (
     <div
@@ -29,8 +30,10 @@ export function UsagePanel({ usage }: { usage: UsageState | null }) {
       title={
         usage
           ? [
-              `上下文: ${usage.contextUsed} / ${usage.contextSize || "?"} tokens`,
-              `本轮 输入 ${usage.lastInput} · 输出 ${usage.lastOutput} · 推理 ${usage.lastReasoning} · 缓存 ${usage.lastCached}`,
+              `上下文占用: ${usage.contextUsed} / ${usage.contextSize || "?"} tokens（ACP 可靠字段）`,
+              hasIo
+                ? `本轮 输入 ${usage.lastInput} · 输出 ${usage.lastOutput} · 推理 ${usage.lastReasoning} · 缓存 ${usage.lastCached}`
+                : "输入/输出：Grok ACP 流式一般不下发明细，本轮完成后会估算",
               `累计 输入 ${usage.sumInput} · 输出 ${usage.sumOutput} · 推理 ${usage.sumReasoning}`,
               `回合 ${usage.turns}`,
             ].join("\n")
@@ -48,8 +51,13 @@ export function UsagePanel({ usage }: { usage: UsageState | null }) {
             </span>
             <span className="usage-sep">|</span>
             <span className="usage-sub">
-              本轮 ↑{fmtTok(usage.lastInput)} ↓{fmtTok(usage.lastOutput)}
-              {usage.lastReasoning ? ` 思${fmtTok(usage.lastReasoning)}` : ""}
+              {hasIo
+                ? `本轮 ↑${fmtTok(usage.lastInput)} ↓${fmtTok(usage.lastOutput)}${
+                    usage.lastReasoning ? ` 思${fmtTok(usage.lastReasoning)}` : ""
+                  }`
+                : usage.contextUsed > 0
+                  ? "本轮明细待回合结束"
+                  : "本轮 —"}
             </span>
             <span className="usage-sep">|</span>
             <span className="usage-sub">

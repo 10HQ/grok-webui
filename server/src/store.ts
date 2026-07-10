@@ -10,6 +10,13 @@ export type Project = {
   updatedAt: string;
 };
 
+/** 按发生顺序的流式片段：思考 / 正文 / 工具 / 计划 */
+export type TimelineItem =
+  | { id: string; kind: "thought"; text: string }
+  | { id: string; kind: "text"; text: string }
+  | { id: string; kind: "tool"; toolId: string }
+  | { id: string; kind: "plan"; entries: Array<{ content: string; status?: string }> };
+
 export type ThreadMessage =
   | { id: string; role: "user"; text: string; ts: string }
   | {
@@ -19,6 +26,8 @@ export type ThreadMessage =
       thoughts: string;
       tools: ToolEvent[];
       plan?: Array<{ content: string; status?: string }>;
+      /** 时间线：保证思考与工具按真实顺序展示 */
+      timeline?: TimelineItem[];
       ts: string;
       status: "streaming" | "done" | "error";
       error?: string;
@@ -83,14 +92,40 @@ function ensure() {
   }
 }
 
+let memCache: Db | null = null;
+let writeTimer: ReturnType<typeof setTimeout> | null = null;
+let dirty = false;
+
 function read(): Db {
   ensure();
-  return JSON.parse(fs.readFileSync(DB_PATH, "utf8")) as Db;
+  if (memCache) return memCache;
+  memCache = JSON.parse(fs.readFileSync(DB_PATH, "utf8")) as Db;
+  return memCache;
 }
 
-function write(db: Db) {
+function write(db: Db, immediate = false) {
   ensure();
-  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), "utf8");
+  memCache = db;
+  dirty = true;
+  const flush = () => {
+    if (!dirty || !memCache) return;
+    dirty = false;
+    fs.writeFileSync(DB_PATH, JSON.stringify(memCache, null, 2), "utf8");
+  };
+  if (immediate) {
+    if (writeTimer) {
+      clearTimeout(writeTimer);
+      writeTimer = null;
+    }
+    flush();
+    return;
+  }
+  // 流式更新时合并写盘，降低磁盘抖动
+  if (writeTimer) return;
+  writeTimer = setTimeout(() => {
+    writeTimer = null;
+    flush();
+  }, 280);
 }
 
 export const store = {
@@ -166,14 +201,19 @@ export const store = {
     return t;
   },
 
-  updateThread(id: string, patch: Partial<Thread>) {
+  updateThread(id: string, patch: Partial<Thread>, opts?: { flush?: boolean }) {
     const db = read();
     const t = db.threads.find((x) => x.id === id);
     if (!t) return null;
     Object.assign(t, patch, { updatedAt: new Date().toISOString() });
     const p = db.projects.find((x) => x.id === t.projectId);
     if (p) p.updatedAt = t.updatedAt;
-    write(db);
+    // 消息流式替换默认防抖；状态变更/结束立即落盘
+    const flush =
+      opts?.flush === true ||
+      patch.status != null ||
+      (patch.messages == null && patch.usage == null);
+    write(db, flush);
     return t;
   },
 
@@ -199,7 +239,20 @@ export const store = {
   },
 
   replaceMessages(threadId: string, messages: ThreadMessage[]) {
-    return this.updateThread(threadId, { messages });
+    // 流式高频调用：防抖写盘
+    return this.updateThread(threadId, { messages }, { flush: false });
+  },
+
+  /** 强制把内存库刷到磁盘（进程退出前可调） */
+  flush() {
+    if (writeTimer) {
+      clearTimeout(writeTimer);
+      writeTimer = null;
+    }
+    if (dirty && memCache) {
+      dirty = false;
+      fs.writeFileSync(DB_PATH, JSON.stringify(memCache, null, 2), "utf8");
+    }
   },
 
   exportThreadMarkdown(id: string): string | null {
@@ -222,17 +275,36 @@ export const store = {
         lines.push(`## User`, "", m.text, "");
       } else {
         lines.push(`## Assistant`, "");
-        if (m.thoughts) {
-          lines.push(`<details><summary>Thinking</summary>`, "", m.thoughts, "", `</details>`, "");
-        }
-        if (m.tools?.length) {
-          lines.push(`### Tools`, "");
-          for (const tool of m.tools) {
-            lines.push(`- **${tool.title}** (${tool.status})`);
+        if (m.timeline?.length) {
+          for (const item of m.timeline) {
+            if (item.kind === "thought" && item.text.trim()) {
+              lines.push(`### 思考过程`, "", item.text, "");
+            } else if (item.kind === "text" && item.text.trim()) {
+              lines.push(item.text, "");
+            } else if (item.kind === "tool") {
+              const tool = m.tools?.find((t) => t.id === item.toolId);
+              if (tool) lines.push(`- 工具 **${tool.title}** (${tool.status})`, "");
+            } else if (item.kind === "plan") {
+              lines.push(`### 执行计划`, "");
+              item.entries.forEach((e, i) =>
+                lines.push(`${i + 1}. ${e.content}${e.status ? ` · ${e.status}` : ""}`)
+              );
+              lines.push("");
+            }
           }
-          lines.push("");
+        } else {
+          if (m.thoughts) {
+            lines.push(`### 思考过程`, "", m.thoughts, "");
+          }
+          if (m.tools?.length) {
+            lines.push(`### 工具`, "");
+            for (const tool of m.tools) {
+              lines.push(`- **${tool.title}** (${tool.status})`);
+            }
+            lines.push("");
+          }
+          lines.push(m.text || m.error || "", "");
         }
-        lines.push(m.text || m.error || "", "");
       }
     }
     if (t.usage) {
