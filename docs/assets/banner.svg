@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-label="Grok Code WebUI">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0c0d10"/>
+      <stop offset="50%" stop-color="#12141a"/>
+      <stop offset="100%" stop-color="#15131c"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#6ea8ff"/>
+      <stop offset="100%" stop-color="#8b7cff"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0%" y1="0%" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6ea8ff" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#8b7cff" stop-opacity="0.08"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="360" fill="url(#bg)"/>
+  <circle cx="980" cy="80" r="160" fill="url(#glow)"/>
+  <circle cx="180" cy="300" r="120" fill="url(#glow)"/>
+  <rect x="48" y="48" width="1104" height="264" rx="24" fill="#181b24" stroke="#2a3040" stroke-width="2"/>
+  <!-- window dots -->
+  <circle cx="88" cy="88" r="7" fill="#f07178"/>
+  <circle cx="112" cy="88" r="7" fill="#e6b450"/>
+  <circle cx="136" cy="88" r="7" fill="#3ecf8e"/>
+  <!-- brand mark -->
+  <rect x="80" y="130" width="72" height="72" rx="18" fill="url(#accent)"/>
+  <text x="116" y="180" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="40" font-weight="700" fill="#0c0d10">G</text>
+  <text x="180" y="162" font-family="Segoe UI, system-ui, sans-serif" font-size="42" font-weight="700" fill="#e8eaf0">Grok Code WebUI</text>
+  <text x="180" y="202" font-family="Segoe UI, system-ui, sans-serif" font-size="22" fill="#9aa3b5">浏览器里的 Grok Agent 工作台 · Chinese-first coding UI</text>
+  <text x="180" y="248" font-family="Cascadia Code, Consolas, monospace" font-size="16" fill="#6ea8ff">thinking timeline · tools · git push · voice · plugins</text>
+  <!-- fake chat chips -->
+  <rect x="720" y="120" width="380" height="36" rx="10" fill="#1a2333"/>
+  <text x="736" y="143" font-family="Segoe UI, system-ui, sans-serif" font-size="14" fill="#9aa3b5">梳理本仓库结构，用中文总结架构…</text>
+  <rect x="720" y="170" width="340" height="36" rx="10" fill="#15131c" stroke="#3b3358"/>
+  <text x="736" y="193" font-family="Segoe UI, system-ui, sans-serif" font-size="14" fill="#c4b5fd">思考过程 · 时间线流式展示</text>
+  <rect x="720" y="220" width="300" height="36" rx="10" fill="#141820"/>
+  <text x="736" y="243" font-family="Segoe UI, system-ui, sans-serif" font-size="14" fill="#6ea8ff">工具 · git status · 完成</text>
+</svg>

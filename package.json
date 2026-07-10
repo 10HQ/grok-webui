@@ -2,7 +2,19 @@
   "name": "grok-webui",
   "version": "1.6.0",
   "private": true,
-  "description": "Grok Code WebUI — Chinese agent coding interface for Grok",
+  "description": "Browser workspace for Grok coding agent — thinking timeline, tools, Git push, Chinese-first UI",
+  "keywords": [
+    "grok",
+    "xai",
+    "grok-cli",
+    "ai-agent",
+    "coding-agent",
+    "webui",
+    "react",
+    "typescript",
+    "chinese",
+    "developer-tools"
+  ],
   "scripts": {
     "build:web": "npm run build -w web",
     "dev": "npm run build -w web && npm run dev -w server",
